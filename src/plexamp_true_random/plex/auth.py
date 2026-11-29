@@ -1,27 +1,96 @@
-"""Plex's browser-based PIN authorization flow.
+"""Modern Plex Ed25519/JWT PIN authorization flow.
 
-This implements Plex's currently documented opaque-token PIN flow. The resulting
-account token is intended for Plex account resource discovery; the per-server
-access token returned by resource discovery is used for PMS API requests.
+The device private key must be persisted securely by the application (Windows
+DPAPI/Credential Manager integration is a separate storage layer). Never log
+or commit the private key or the returned Plex auth token.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
+import secrets
+import time
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
 import httpx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .discovery import CLIENT_IDENTIFIER
 from .client import PlexError, PlexProtocolError
+from .discovery import CLIENT_IDENTIFIER
 
-PINS_URL = "https://plex.tv/api/v2/pins"
+PINS_URL = "https://clients.plex.tv/api/v2/pins"
 AUTH_URL = "https://app.plex.tv/auth"
+PRODUCT = "Plexamp True Random"
+
+
+def _b64url(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def _canonical_json(value: dict[str, object]) -> bytes:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class PlexDeviceKey:
+    """Ed25519 device identity used to sign short-lived Plex device JWTs."""
+
+    private_key: Ed25519PrivateKey
+
+    @classmethod
+    def generate(cls) -> "PlexDeviceKey":
+        return cls(Ed25519PrivateKey.generate())
+
+    @classmethod
+    def from_private_bytes(cls, value: bytes) -> "PlexDeviceKey":
+        key = Ed25519PrivateKey.from_private_bytes(value)
+        return cls(key)
+
+    def private_bytes(self) -> bytes:
+        return self.private_key.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+
+    @property
+    def public_bytes(self) -> bytes:
+        return self.private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+
+    @property
+    def jwk(self) -> dict[str, str]:
+        x = _b64url(self.public_bytes)
+        thumbprint_input = _canonical_json({"crv": "Ed25519", "kty": "OKP", "x": x})
+        kid = _b64url(hashlib.sha256(thumbprint_input).digest())
+        return {"kty": "OKP", "crv": "Ed25519", "x": x, "kid": kid, "alg": "EdDSA"}
+
+    def sign_device_jwt(self, *, nonce: str, lifetime_seconds: int = 3600) -> str:
+        now = int(time.time())
+        header = {"alg": "EdDSA", "typ": "JWT", "kid": self.jwk["kid"]}
+        payload = {
+            "nonce": nonce,
+            "scope": "username,email,friendly_name",
+            "aud": "plex.tv",
+            "iss": CLIENT_IDENTIFIER,
+            "iat": now,
+            "exp": now + lifetime_seconds,
+        }
+        signing_input = f"{_b64url(_canonical_json(header))}.{_b64url(_canonical_json(payload))}"
+        signature = self.private_key.sign(signing_input.encode("ascii"))
+        return f"{signing_input}.{_b64url(signature)}"
 
 
 @dataclass(frozen=True, slots=True)
 class PlexPin:
     pin_id: int
     code: str
+    nonce: str
     auth_url: str
 
 
@@ -31,7 +100,7 @@ class PlexPinStatus:
     auth_token: str | None
 
 
-def build_auth_url(code: str, *, product: str = "Plexamp True Random") -> str:
+def build_auth_url(code: str, *, product: str = PRODUCT) -> str:
     if not code:
         raise ValueError("PIN code is required")
     fragment = urlencode({
@@ -43,7 +112,7 @@ def build_auth_url(code: str, *, product: str = "Plexamp True Random") -> str:
 
 
 class PlexPinClient:
-    """Create and poll Plex PINs without asking the user for a password."""
+    """Create a PIN and exchange it for a Plex JWT using an Ed25519 device key."""
 
     def __init__(
         self,
@@ -55,7 +124,7 @@ class PlexPinClient:
             timeout=httpx.Timeout(timeout_seconds),
             headers={
                 "Accept": "application/json",
-                "X-Plex-Product": "Plexamp True Random",
+                "X-Plex-Product": PRODUCT,
                 "X-Plex-Client-Identifier": CLIENT_IDENTIFIER,
             },
             follow_redirects=False,
@@ -87,11 +156,12 @@ class PlexPinClient:
             raise PlexError(f"Plex authentication returned HTTP {response.status_code}")
         return response
 
-    async def create_pin(self) -> PlexPin:
+    async def create_pin(self, device_key: PlexDeviceKey) -> PlexPin:
+        nonce = secrets.token_urlsafe(32)
         response = await self._request(
             "POST",
             PINS_URL,
-            params={"strong": "true"},
+            json={"jwk": device_key.jwk, "strong": True},
         )
         try:
             payload = response.json()
@@ -101,12 +171,17 @@ class PlexPinClient:
             raise PlexProtocolError("Plex returned an invalid PIN response") from exc
         if pin_id <= 0 or not code:
             raise PlexProtocolError("Plex returned an invalid PIN response")
-        return PlexPin(pin_id=pin_id, code=code, auth_url=build_auth_url(code))
+        return PlexPin(pin_id=pin_id, code=code, nonce=nonce, auth_url=build_auth_url(code))
 
-    async def check_pin(self, pin_id: int) -> PlexPinStatus:
-        if pin_id <= 0:
+    async def check_pin(self, pin: PlexPin, device_key: PlexDeviceKey) -> PlexPinStatus:
+        if pin.pin_id <= 0:
             raise ValueError("pin_id must be positive")
-        response = await self._request("GET", f"{PINS_URL}/{pin_id}")
+        device_jwt = device_key.sign_device_jwt(nonce=pin.nonce)
+        response = await self._request(
+            "GET",
+            f"{PINS_URL}/{pin.pin_id}",
+            params={"deviceJWT": device_jwt},
+        )
         try:
             payload = response.json()
         except ValueError as exc:
