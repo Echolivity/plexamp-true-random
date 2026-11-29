@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
@@ -117,7 +118,6 @@ class PlexPinClient:
         self._http = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds),
             headers={
-                "Accept": "application/json",
                 "X-Plex-Product": PRODUCT,
                 "X-Plex-Client-Identifier": CLIENT_IDENTIFIER,
             },
@@ -155,6 +155,7 @@ class PlexPinClient:
             "POST",
             PINS_URL,
             json={"jwk": device_key.jwk, "strong": True},
+            headers={"Accept": "application/json"},
         )
         try:
             payload = response.json()
@@ -174,14 +175,19 @@ class PlexPinClient:
             "GET",
             f"{PINS_URL}/{pin.pin_id}",
             params={"deviceJWT": device_jwt},
+            headers={"Accept": "application/xml"},
         )
+        # Some Plex clients receive a legacy token when JSON is requested for
+        # this endpoint. XML returns the JWT authToken attribute reliably.
         try:
-            payload = response.json()
-        except ValueError as exc:
+            if response.headers.get("content-type", "").lower().startswith("application/json"):
+                payload = response.json()
+                token = payload.get("authToken") if isinstance(payload, dict) else None
+            else:
+                root = ET.fromstring(response.content)
+                token = root.attrib.get("authToken")
+        except (ValueError, ET.ParseError) as exc:
             raise PlexProtocolError("Plex returned an invalid PIN status response") from exc
-        if not isinstance(payload, dict):
-            raise PlexProtocolError("Plex returned an invalid PIN status response")
-        token = payload.get("authToken")
         if token is not None and not isinstance(token, str):
             raise PlexProtocolError("Plex returned an invalid authentication token")
         return PlexPinStatus(claimed=bool(token), auth_token=token or None)
