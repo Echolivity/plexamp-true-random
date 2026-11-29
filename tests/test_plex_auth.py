@@ -80,6 +80,7 @@ async def test_check_pin_exchanges_signed_device_jwt_for_auth_token():
         assert request.method == "GET"
         assert request.url.host == "clients.plex.tv"
         assert request.url.path == "/api/v2/pins/1234"
+        assert request.headers["Accept"] == "application/xml"
         device_jwt = request.url.params["deviceJWT"]
         header_part, payload_part, signature_part = device_jwt.split(".")
         payload = decode_segment(payload_part)
@@ -98,3 +99,22 @@ async def test_check_pin_exchanges_signed_device_jwt_for_auth_token():
 
     assert status.claimed
     assert status.auth_token == "plex-jwt-token"
+
+
+@pytest.mark.asyncio
+async def test_check_pin_parses_xml_jwt_auth_token():
+    key = PlexDeviceKey.generate()
+    pin = PlexPin(pin_id=5678, code="code", auth_url="https://app.plex.tv/auth")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/xml"},
+            content=b'<Pin id="5678" authToken="eyJ.jwt.token" />',
+        )
+
+    async with PlexPinClient(transport=httpx.MockTransport(handler)) as client:
+        status = await client.check_pin(pin, key)
+
+    assert status.claimed is True
+    assert status.auth_token == "eyJ.jwt.token"
