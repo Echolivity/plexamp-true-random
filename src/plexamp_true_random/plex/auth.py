@@ -1,15 +1,13 @@
-"""Modern Plex Ed25519/JWT PIN authorization flow.
+"""Plex's Ed25519/JWT browser PIN authorization flow.
 
-The device private key must be persisted securely by the application (Windows
-DPAPI/Credential Manager integration is a separate storage layer). Never log
-or commit the private key or the returned Plex auth token.
+The initial PIN exchange signs a device JWT with aud and iss claims. The nonce
+claim is used by the separate token-refresh flow, not by this PIN exchange.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
-import secrets
 import time
 from dataclasses import dataclass
 from urllib.parse import urlencode
@@ -36,7 +34,7 @@ def _canonical_json(value: dict[str, object]) -> bytes:
 
 @dataclass(frozen=True, slots=True)
 class PlexDeviceKey:
-    """Ed25519 device identity used to sign short-lived Plex device JWTs."""
+    """Ed25519 device identity. Persist private_bytes only in OS secure storage."""
 
     private_key: Ed25519PrivateKey
 
@@ -46,8 +44,7 @@ class PlexDeviceKey:
 
     @classmethod
     def from_private_bytes(cls, value: bytes) -> "PlexDeviceKey":
-        key = Ed25519PrivateKey.from_private_bytes(value)
-        return cls(key)
+        return cls(Ed25519PrivateKey.from_private_bytes(value))
 
     def private_bytes(self) -> bytes:
         return self.private_key.private_bytes(
@@ -70,12 +67,10 @@ class PlexDeviceKey:
         kid = _b64url(hashlib.sha256(thumbprint_input).digest())
         return {"kty": "OKP", "crv": "Ed25519", "x": x, "kid": kid, "alg": "EdDSA"}
 
-    def sign_device_jwt(self, *, nonce: str, lifetime_seconds: int = 3600) -> str:
+    def sign_pin_jwt(self, *, lifetime_seconds: int = 300) -> str:
         now = int(time.time())
         header = {"alg": "EdDSA", "typ": "JWT", "kid": self.jwk["kid"]}
         payload = {
-            "nonce": nonce,
-            "scope": "username,email,friendly_name",
             "aud": "plex.tv",
             "iss": CLIENT_IDENTIFIER,
             "iat": now,
@@ -90,7 +85,6 @@ class PlexDeviceKey:
 class PlexPin:
     pin_id: int
     code: str
-    nonce: str
     auth_url: str
 
 
@@ -157,7 +151,6 @@ class PlexPinClient:
         return response
 
     async def create_pin(self, device_key: PlexDeviceKey) -> PlexPin:
-        nonce = secrets.token_urlsafe(32)
         response = await self._request(
             "POST",
             PINS_URL,
@@ -171,12 +164,12 @@ class PlexPinClient:
             raise PlexProtocolError("Plex returned an invalid PIN response") from exc
         if pin_id <= 0 or not code:
             raise PlexProtocolError("Plex returned an invalid PIN response")
-        return PlexPin(pin_id=pin_id, code=code, nonce=nonce, auth_url=build_auth_url(code))
+        return PlexPin(pin_id=pin_id, code=code, auth_url=build_auth_url(code))
 
     async def check_pin(self, pin: PlexPin, device_key: PlexDeviceKey) -> PlexPinStatus:
         if pin.pin_id <= 0:
             raise ValueError("pin_id must be positive")
-        device_jwt = device_key.sign_device_jwt(nonce=pin.nonce)
+        device_jwt = device_key.sign_pin_jwt()
         response = await self._request(
             "GET",
             f"{PINS_URL}/{pin.pin_id}",
