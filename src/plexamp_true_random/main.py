@@ -91,14 +91,23 @@ async def poll_plex_pin(pin_id: int) -> dict[str, Any]:
 
 
 @app.get("/api/plex/servers")
-def list_plex_servers() -> dict[str, Any]:
+async def list_plex_servers() -> dict[str, Any]:
     try:
-        token = _credential_store().get_secret("account-token")
+        store = _credential_store()
+        token = store.get_secret("account-token")
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not token:
         return {"connected": False, "servers": []}
-    return {"connected": True, "servers": [_server_summary(s) for s in _servers.values()]}
+    try:
+        discovered = await discover_servers(token)
+    except PlexError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    _servers.clear()
+    for server in discovered:
+        _servers[server.machine_identifier] = server
+        store.set_secret(f"server-token:{server.machine_identifier}", server.access_token)
+    return {"connected": True, "servers": [_server_summary(s) for s in discovered]}
 
 
 @app.get("/api/plex/libraries/{machine_identifier}")
