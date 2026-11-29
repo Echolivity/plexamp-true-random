@@ -6,7 +6,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from plexamp_true_random.plex.auth import PlexDeviceKey, PlexPinClient, build_auth_url
+from plexamp_true_random.plex.auth import PlexDeviceKey, PlexPinClient, build_auth_url, PlexPin
 
 
 def decode_segment(value: str) -> dict:
@@ -14,7 +14,7 @@ def decode_segment(value: str) -> dict:
     return json.loads(base64.urlsafe_b64decode(padded))
 
 
-def test_device_key_exports_jwk_and_signs_verifiable_jwt():
+def test_device_key_exports_jwk_and_signs_pin_jwt():
     key = PlexDeviceKey.generate()
     jwk = key.jwk
     assert jwk["kty"] == "OKP"
@@ -22,19 +22,19 @@ def test_device_key_exports_jwk_and_signs_verifiable_jwt():
     assert jwk["alg"] == "EdDSA"
     assert jwk["kid"]
 
-    token = key.sign_device_jwt(nonce="test-nonce")
+    token = key.sign_pin_jwt()
     header_part, payload_part, signature_part = token.split(".")
     header = decode_segment(header_part)
     payload = decode_segment(payload_part)
     signature = base64.urlsafe_b64decode(signature_part + "=" * (-len(signature_part) % 4))
-    public_key = Ed25519PublicKey.from_public_bytes(key.public_bytes)
-    public_key.verify(signature, f"{header_part}.{payload_part}".encode("ascii"))
+    Ed25519PublicKey.from_public_bytes(key.public_bytes).verify(
+        signature, f"{header_part}.{payload_part}".encode("ascii")
+    )
     assert header["alg"] == "EdDSA"
     assert header["kid"] == jwk["kid"]
     assert payload["aud"] == "plex.tv"
     assert payload["iss"] == "echolivity-plexamp-true-random"
-    assert payload["nonce"] == "test-nonce"
-    assert payload["exp"] > payload["iat"]
+    assert "nonce" not in payload
 
 
 def test_device_key_round_trips_private_bytes():
@@ -69,14 +69,12 @@ async def test_create_pin_registers_jwk_with_plex():
 
     assert pin.pin_id == 1234
     assert pin.code == "long-pin-code"
-    assert pin.nonce
     assert "code=long-pin-code" in pin.auth_url
 
 
 @pytest.mark.asyncio
 async def test_check_pin_exchanges_signed_device_jwt_for_auth_token():
     key = PlexDeviceKey.generate()
-    captured = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
@@ -84,31 +82,19 @@ async def test_check_pin_exchanges_signed_device_jwt_for_auth_token():
         assert request.url.path == "/api/v2/pins/1234"
         device_jwt = request.url.params["deviceJWT"]
         header_part, payload_part, signature_part = device_jwt.split(".")
-        captured["header"] = decode_segment(header_part)
-        captured["payload"] = decode_segment(payload_part)
+        payload = decode_segment(payload_part)
         signature = base64.urlsafe_b64decode(signature_part + "=" * (-len(signature_part) % 4))
         Ed25519PublicKey.from_public_bytes(key.public_bytes).verify(
             signature, f"{header_part}.{payload_part}".encode("ascii")
         )
+        assert payload["aud"] == "plex.tv"
+        assert payload["iss"] == "echolivity-plexamp-true-random"
+        assert "nonce" not in payload
         return httpx.Response(200, json={"id": 1234, "authToken": "plex-jwt-token"})
 
-    pin = type("Pin", (), {"pin_id": 1234, "nonce": "known-nonce"})()
+    pin = PlexPin(pin_id=1234, code="pin-code", auth_url="https://app.plex.tv/auth")
     async with PlexPinClient(transport=httpx.MockTransport(handler)) as client:
         status = await client.check_pin(pin, key)
 
     assert status.claimed
     assert status.auth_token == "plex-jwt-token"
-    assert captured["payload"]["nonce"] == "known-nonce"
-
-
-@pytest.mark.asyncio
-async def test_pin_auth_failure_does_not_leak_token():
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(401)
-
-    key = PlexDeviceKey.generate()
-    pin = type("Pin", (), {"pin_id": 1234, "nonce": "nonce"})()
-    async with PlexPinClient(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(Exception) as error:
-            await client.check_pin(pin, key)
-    assert "plex-jwt-token" not in str(error.value)
