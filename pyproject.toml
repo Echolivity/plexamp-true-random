@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "TBD" }
 dependencies = [
+  "httpx>=0.27,<1.0",
   "fastapi>=0.115,<1.0",
   "uvicorn[standard]>=0.30,<1.0",
 ]
