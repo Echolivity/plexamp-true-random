@@ -243,6 +243,13 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
     return job.public()
 
 
+@app.get("/api/plex/playlists/active")
+def active_playlist_job() -> dict[str, Any]:
+    """Return the running playlist job, if any, so a reloaded page can reattach."""
+    running = next((job for job in _jobs.values() if job.status == "running"), None)
+    return {"job": running.public() if running else None}
+
+
 @app.get("/api/plex/playlists/jobs/{job_id}")
 def playlist_job_status(job_id: str) -> dict[str, Any]:
     job = _jobs.get(job_id)
@@ -343,6 +350,12 @@ progress::-moz-progress-bar{background:var(--accent)}
 .job.error{color:var(--err)}
 footer{margin-top:28px;color:var(--muted);font-size:.85rem;text-align:center}
 @keyframes spin{to{transform:rotate(360deg)}}
+progress:not([value]){background:linear-gradient(90deg,var(--border) 0 35%,var(--accent) 35% 65%,var(--border) 65%) 0 0/300% 100%;animation:slide 1.4s linear infinite}
+progress:not([value])::-webkit-progress-bar{background:transparent}
+progress:not([value])::-moz-progress-bar{background:transparent}
+.activejob{margin-bottom:16px;padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);display:grid;gap:10px}
+.activejob strong{color:var(--text)}
+@keyframes slide{from{background-position:100% 0}to{background-position:0 0}}
 @keyframes pulse{50%{opacity:.35}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
@@ -377,6 +390,11 @@ footer{margin-top:28px;color:var(--muted);font-size:.85rem;text-align:center}
 
 <section class="card" aria-labelledby="h-servers">
   <div class="card-head"><span class="step">2</span><h2 id="h-servers">Your Plex servers</h2><button id="refresh" class="ghost" hidden>Refresh</button></div>
+  <div id="activejob" class="activejob" hidden aria-live="polite">
+    <strong id="activejob-title"></strong>
+    <progress id="activejob-bar"></progress>
+    <p id="activejob-msg" class="job"></p>
+  </div>
   <div id="servers" class="empty">Connect to Plex to see your servers.</div>
 </section>
 
@@ -488,10 +506,23 @@ function libraryItem(server,lib){
   return li;
 }
 
+async function reattachJob(){
+  let active;
+  try{active=(await api('/api/plex/playlists/active')).job}catch{return}
+  if(!active)return;
+  const box=$('#activejob'),bar=$('#activejob-bar'),msg=$('#activejob-msg');
+  $('#activejob-title').textContent='Creating “'+active.title+'”';
+  box.hidden=false;bar.hidden=false;msg.className='job';msg.textContent=describeJob(active);
+  lockControls(true);
+  try{await watchJob(active.job_id,bar,msg)}
+  catch(e){bar.hidden=true;msg.className='job error';msg.textContent=e.message}
+  finally{lockControls(false)}
+}
+
 async function loadServers(){
   try{
     const d=await api('/api/plex/servers');
-    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[])}
+    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[]);reattachJob()}
     else{setConnected(false);say('Sign in with your Plex account to continue.')}
   }catch(e){say('Couldn’t load your saved Plex sign-in: '+e.message,'error')}
 }

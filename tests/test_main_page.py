@@ -117,3 +117,14 @@ def test_only_one_playlist_job_runs_at_a_time(plex_setup):
             "/api/plex/playlists", json={"machine_identifier": "abc123", "library_key": "7"}
         )
     assert response.status_code == 409
+
+
+def test_active_job_endpoint_reports_only_running_jobs(plex_setup):
+    with TestClient(app) as client:
+        assert client.get("/api/plex/playlists/active").json() == {"job": None}
+        main._jobs["old"] = main._PlaylistJob(job_id="old", title="Done", status="done")
+        assert client.get("/api/plex/playlists/active").json() == {"job": None}
+        main._jobs["now"] = main._PlaylistJob(job_id="now", title="Mix", stage="creating", done=400, total=1000)
+        job = client.get("/api/plex/playlists/active").json()["job"]
+    assert job["job_id"] == "now"
+    assert (job["stage"], job["done"], job["total"]) == ("creating", 400, 1000)
