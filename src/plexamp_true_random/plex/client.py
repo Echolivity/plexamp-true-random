@@ -1,12 +1,13 @@
 """Minimal asynchronous Plex Media Server API client.
 
-The client deliberately handles library discovery and track enumeration only.
-Playlist mutation is kept out of this first connectivity milestone.
+The client handles library discovery, track enumeration, and creation of
+ordinary (non-smart) audio playlists from track rating keys.
 """
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Self
 from urllib.parse import urlsplit
@@ -49,6 +50,30 @@ class PlexTrack:
     track_number: int | None
     disc_number: int | None
     guid: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PlexPlaylist:
+    rating_key: str
+    title: str
+    leaf_count: int | None
+
+
+_RATING_KEY = re.compile(r"[0-9]+")
+_MACHINE_ID = re.compile(r"[A-Za-z0-9-]+")
+
+
+def _library_uri(machine_identifier: str, rating_keys: Sequence[str]) -> str:
+    """Build the server:// URI Plex uses to reference library items in order."""
+    if not _MACHINE_ID.fullmatch(machine_identifier):
+        raise ValueError("machine_identifier must be alphanumeric")
+    if not rating_keys:
+        raise ValueError("At least one rating key is required")
+    for key in rating_keys:
+        if not _RATING_KEY.fullmatch(key):
+            raise ValueError(f"Invalid Plex rating key: {key!r}")
+    joined = ",".join(rating_keys)
+    return f"server://{machine_identifier}/com.plexapp.plugins.library/library/metadata/{joined}"
 
 
 def _validate_server_url(server_url: str) -> str:
@@ -111,8 +136,13 @@ class PlexClient:
         await self._http.aclose()
 
     async def _get(self, path: str, *, params: dict[str, str | int] | None = None) -> httpx.Response:
+        return await self._request("GET", path, params=params)
+
+    async def _request(
+        self, method: str, path: str, *, params: dict[str, str | int] | None = None
+    ) -> httpx.Response:
         try:
-            response = await self._http.get(path, params=params)
+            response = await self._http.request(method, path, params=params)
         except httpx.HTTPError as exc:
             raise PlexError(f"Could not reach Plex server: {exc}") from exc
         if response.status_code in {401, 403}:
@@ -142,6 +172,71 @@ class PlexClient:
             if key and title and library_type in {"artist", "music"}:
                 libraries.append(PlexLibrary(key=key, title=title, library_type=library_type))
         return libraries
+
+    async def create_playlist(
+        self, title: str, machine_identifier: str, rating_keys: Sequence[str]
+    ) -> PlexPlaylist:
+        """Create an ordinary audio playlist holding ``rating_keys`` in order.
+
+        Plex requires at least one item to create a playlist. Append further
+        items with :meth:`add_to_playlist`.
+        """
+        title = title.strip()
+        if not title:
+            raise ValueError("A playlist title is required")
+        response = await self._request(
+            "POST",
+            "/playlists",
+            params={
+                "type": "audio",
+                "title": title,
+                "smart": 0,
+                "uri": _library_uri(machine_identifier, rating_keys),
+            },
+        )
+        node = _xml_root(response).find("Playlist")
+        if node is None or not node.attrib.get("ratingKey"):
+            raise PlexProtocolError("Plex did not return the created playlist")
+        return PlexPlaylist(
+            rating_key=node.attrib["ratingKey"],
+            title=node.attrib.get("title", title),
+            leaf_count=_optional_int(node.attrib.get("leafCount")),
+        )
+
+    async def add_to_playlist(
+        self, playlist_key: str, machine_identifier: str, rating_keys: Sequence[str]
+    ) -> None:
+        """Append ``rating_keys`` to the end of a playlist, in order."""
+        _require_rating_key(playlist_key, "playlist_key")
+        await self._request(
+            "PUT",
+            f"/playlists/{playlist_key}/items",
+            params={"uri": _library_uri(machine_identifier, rating_keys)},
+        )
+
+    async def iter_playlist_item_keys(self, playlist_key: str) -> AsyncIterator[str]:
+        """Yield the rating keys of a playlist's items in playlist order."""
+        _require_rating_key(playlist_key, "playlist_key")
+        start = 0
+        while True:
+            response = await self._get(
+                f"/playlists/{playlist_key}/items",
+                params={
+                    "X-Plex-Container-Start": start,
+                    "X-Plex-Container-Size": self.page_size,
+                },
+            )
+            root = _xml_root(response)
+            nodes = list(root)
+            for node in nodes:
+                rating_key = node.attrib.get("ratingKey")
+                if not rating_key:
+                    raise PlexProtocolError("Plex returned a playlist item without a rating key")
+                yield rating_key
+            start += len(nodes)
+            total = _optional_int(root.attrib.get("totalSize"))
+            if not nodes or len(nodes) < self.page_size or (total is not None and start >= total):
+                break
 
     async def iter_tracks(self, library_key: str) -> AsyncIterator[PlexTrack]:
         """Yield tracks in server order, fetching one bounded page at a time."""
@@ -173,12 +268,11 @@ class PlexClient:
 
             for node in nodes:
                 rating_key = node.attrib.get("ratingKey")
-                title = node.attrib.get("title")
-                if not rating_key or not title:
+                if not rating_key:
                     continue
                 yield PlexTrack(
                     rating_key=rating_key,
-                    title=title,
+                    title=node.attrib.get("title", ""),
                     artist=node.attrib.get("grandparentTitle"),
                     album=node.attrib.get("parentTitle"),
                     duration_ms=_optional_int(node.attrib.get("duration")),
@@ -190,6 +284,11 @@ class PlexClient:
             start += len(nodes)
             if start >= reported_total or len(nodes) < self.page_size:
                 break
+
+
+def _require_rating_key(value: str, name: str) -> None:
+    if not _RATING_KEY.fullmatch(value):
+        raise ValueError(f"{name} must be a numeric Plex rating key")
 
 
 def _optional_int(value: str | None) -> int | None:

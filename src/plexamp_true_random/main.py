@@ -1,13 +1,23 @@
 """Local FastAPI application and browser UI."""
 from __future__ import annotations
 
+import asyncio
 import base64
-from dataclasses import asdict
+import secrets
+from dataclasses import asdict, dataclass, field, fields
+from datetime import date
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 
+from .playlist import (
+    EmptyLibraryError,
+    PlaylistVerificationError,
+    Progress,
+    create_shuffled_playlist,
+)
 from .plex.auth import PlexDeviceKey, PlexPin, PlexPinClient
 from .plex.client import PlexClient, PlexError
 from .plex.discovery import PlexServerResource, discover_servers, rank_connections
@@ -139,6 +149,108 @@ async def list_plex_libraries(machine_identifier: str) -> dict[str, Any]:
     raise HTTPException(status_code=502, detail=f"No advertised server connection succeeded ({reason})")
 
 
+@dataclass
+class _PlaylistJob:
+    job_id: str
+    title: str
+    status: str = "running"  # running | done | failed
+    stage: str = "starting"
+    done: int = 0
+    total: int | None = None
+    error: str | None = None
+    playlist_key: str | None = None
+    track_count: int | None = None
+    task: asyncio.Task[None] | None = field(default=None, repr=False)
+
+    def public(self) -> dict[str, Any]:
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name != "task"}
+
+
+_jobs: dict[str, _PlaylistJob] = {}
+
+
+class PlaylistRequest(BaseModel):
+    machine_identifier: str = Field(min_length=1, max_length=100)
+    library_key: str = Field(pattern=r"^[0-9]+$", max_length=20)
+    title: str = Field(default="", max_length=200)
+
+
+async def _open_verified_client(server: PlexServerResource, token: str) -> PlexClient:
+    """Return an open client for the first advertised connection that is this server."""
+    last_error: Exception | None = None
+    for connection in rank_connections(server.connections):
+        try:
+            client = PlexClient(connection.uri, token)
+        except ValueError as exc:
+            last_error = exc
+            continue
+        try:
+            identity = await client.identity()
+            if identity.machine_identifier == server.machine_identifier:
+                return client
+        except Exception as exc:  # noqa: BLE001 - any failure means "try the next connection"
+            last_error = exc
+        await client.aclose()
+    reason = type(last_error).__name__ if last_error else "identity mismatch"
+    raise PlexError(f"No advertised server connection succeeded ({reason})")
+
+
+async def _run_playlist_job(
+    job: _PlaylistJob, server: PlexServerResource, token: str, library_key: str
+) -> None:
+    def on_progress(progress: Progress) -> None:
+        job.stage, job.done, job.total = progress.stage, progress.done, progress.total
+
+    try:
+        job.stage = "connecting"
+        client = await _open_verified_client(server, token)
+        async with client:
+            result = await create_shuffled_playlist(
+                client,
+                machine_identifier=server.machine_identifier,
+                library_key=library_key,
+                title=job.title,
+                on_progress=on_progress,
+            )
+        job.playlist_key, job.track_count = result.playlist_key, result.track_count
+        job.status, job.stage = "done", "done"
+    except PlaylistVerificationError as exc:
+        job.playlist_key = exc.playlist_key
+        job.status, job.error = "failed", f"{exc} The playlist was left in Plex for you to check."
+    except EmptyLibraryError:
+        job.status, job.error = "failed", "This library has no tracks."
+    except (PlexError, ValueError) as exc:
+        job.status, job.error = "failed", str(exc)
+    except Exception as exc:  # noqa: BLE001 - report any failure to the page instead of hanging
+        job.status, job.error = "failed", f"Unexpected error ({type(exc).__name__})"
+
+
+@app.post("/api/plex/playlists", status_code=202)
+async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
+    if any(job.status == "running" for job in _jobs.values()):
+        raise HTTPException(status_code=409, detail="A playlist is already being created")
+    server = _servers.get(request.machine_identifier)
+    if server is None:
+        raise HTTPException(status_code=404, detail="Server not discovered in this session; reconnect to Plex")
+    token = _credential_store().get_secret(f"server-token:{request.machine_identifier}")
+    if not token:
+        raise HTTPException(status_code=401, detail="Server access token is not stored")
+
+    title = request.title.strip() or f"True Random {date.today().isoformat()}"
+    job = _PlaylistJob(job_id=secrets.token_urlsafe(8), title=title)
+    _jobs[job.job_id] = job
+    job.task = asyncio.create_task(_run_playlist_job(job, server, token, request.library_key))
+    return job.public()
+
+
+@app.get("/api/plex/playlists/jobs/{job_id}")
+def playlist_job_status(job_id: str) -> dict[str, Any]:
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown playlist job")
+    return job.public()
+
+
 @app.post("/api/plex/disconnect")
 def disconnect_plex() -> dict[str, str]:
     store = _credential_store()
@@ -213,8 +325,22 @@ button.ghost{background:transparent;color:var(--muted);min-height:34px;padding:0
 .result:empty{display:none}
 .result.error{color:var(--err)}
 .result .via{margin:0 0 8px;overflow-wrap:anywhere}
-.libs{list-style:none;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:8px}
-.libs li{padding:6px 12px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);color:var(--text)}
+.libs{list-style:none;padding:0;margin:0;display:grid;gap:8px}
+.lib{border:1px solid var(--border);border-radius:12px;background:var(--surface-2);padding:10px 12px}
+.lib-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.lib-name{font-weight:600;color:var(--text)}
+button.small{min-height:34px;padding:0 12px;font-size:.9rem}
+.create{margin-top:12px;display:grid;gap:12px}
+.create label{display:grid;gap:6px;font-size:.9rem;color:var(--muted)}
+.create input{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:0 12px;min-height:42px;width:100%}
+progress{width:100%;height:8px;appearance:none;border:0;border-radius:99px;overflow:hidden;background:var(--border)}
+progress::-webkit-progress-bar{background:var(--border)}
+progress::-webkit-progress-value{background:var(--accent);border-radius:99px}
+progress::-moz-progress-bar{background:var(--accent)}
+.job{margin:0;color:var(--muted);overflow-wrap:anywhere}
+.job:empty{display:none}
+.job.ok{color:var(--text)}
+.job.error{color:var(--err)}
 footer{margin-top:28px;color:var(--muted);font-size:.85rem;text-align:center}
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes pulse{50%{opacity:.35}}
@@ -229,10 +355,10 @@ footer{margin-top:28px;color:var(--muted);font-size:.85rem;text-align:center}
   </div>
   <div>
     <h1>Plexamp True Random</h1>
-    <p class="lede">Connect your Plex account and find the music libraries on your server.</p>
+    <p class="lede">Connect your Plex account, pick a music library, and get a playlist in truly random order.</p>
   </div>
 </header>
-<p class="notice">Early preview: shuffled playlist creation isn’t available yet.</p>
+<p class="notice">Early preview: playlist creation hasn’t been tested against a real Plex server yet.</p>
 
 <section class="card" id="step-connect" aria-labelledby="h-connect">
   <div class="card-head"><span class="step">1</span><h2 id="h-connect">Connect to Plex</h2></div>
@@ -288,7 +414,7 @@ function renderServers(servers){
     const local=server.connections.filter(c=>c.local).length;
     info.append(el('strong',null,server.name),
       el('small',null,plural(server.connections.length,'connection','connections')+(local?' · '+local+' local':'')));
-    const btn=el('button','secondary','Find music libraries');
+    const btn=el('button','secondary','Find music libraries');btn.dataset.lock='';
     const result=el('div','result');result.setAttribute('aria-live','polite');
     btn.onclick=async()=>{
       btn.disabled=true;result.className='result';result.textContent='Trying connections…';
@@ -296,12 +422,70 @@ function renderServers(servers){
         const data=await api('/api/plex/libraries/'+encodeURIComponent(server.machine_identifier));
         result.replaceChildren(el('p','via','Connected via '+data.connection));
         if(!data.libraries.length){result.append(el('p',null,'No music libraries on this server.'))}
-        else{const ul=el('ul','libs');data.libraries.forEach(l=>ul.append(el('li',null,l.title)));result.append(ul)}
+        else{const ul=el('ul','libs');data.libraries.forEach(l=>ul.append(libraryItem(server,l)));result.append(ul)}
       }catch(e){result.className='result error';result.textContent=e.message}
       finally{btn.disabled=false}
     };
     head.append(info,btn);row.append(head,result);serversEl.append(row);
   });
+}
+
+const STAGES={starting:'Starting',connecting:'Connecting to your server',loading:'Loading tracks',
+  shuffling:'Shuffling',creating:'Adding tracks to Plex',verifying:'Checking the order in Plex'};
+function fmt(n){return Number(n).toLocaleString()}
+function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
+function lockControls(on){
+  document.querySelectorAll('[data-lock]').forEach(b=>{b.disabled=on});
+  disconnectBtn.disabled=on;connectBtn.disabled=on;refreshBtn.disabled=on;
+}
+function describeJob(j){
+  const label=STAGES[j.stage]||j.stage;
+  if(j.stage==='loading'&&j.done)return label+'… '+fmt(j.done)+' so far';
+  if((j.stage==='creating'||j.stage==='verifying')&&j.total)return label+'… '+fmt(j.done)+' of '+fmt(j.total);
+  return label+'…';
+}
+async function watchJob(id,bar,msg){
+  for(;;){
+    const j=await api('/api/plex/playlists/jobs/'+encodeURIComponent(id));
+    if(j.status==='done'){
+      bar.hidden=true;msg.className='job ok';
+      msg.textContent='Created “'+j.title+'” with '+fmt(j.track_count)+' tracks in verified random order. Find it under Playlists in Plexamp.';
+      return true;
+    }
+    if(j.status==='failed'){bar.hidden=true;msg.className='job error';msg.textContent=j.error||'Playlist creation failed.';return}
+    msg.textContent=describeJob(j);
+    if((j.stage==='creating'||j.stage==='verifying')&&j.total){bar.max=j.total;bar.value=j.done}else{bar.removeAttribute('value')}
+    await sleep(1000);
+  }
+}
+function libraryItem(server,lib){
+  const li=el('li','lib'),row=el('div','lib-row');
+  const open=el('button','secondary small','Create shuffled playlist');open.dataset.lock='';
+  row.append(el('span','lib-name',lib.title),open);
+  const panel=el('div','create');panel.hidden=true;
+  const label=el('label',null,'Playlist name'),input=el('input');
+  input.type='text';input.maxLength=200;
+  input.value='True Random · '+lib.title+' · '+new Date().toLocaleDateString();
+  label.append(input);
+  const go=el('button',null,'Create playlist'),cancel=el('button','ghost','Cancel'),acts=el('div','actions');
+  acts.append(go,cancel);
+  const bar=el('progress');bar.hidden=true;
+  const msg=el('p','job');msg.setAttribute('aria-live','polite');
+  panel.append(label,acts,bar,msg);
+  open.onclick=()=>{panel.hidden=false;open.hidden=true;input.focus();input.select()};
+  cancel.onclick=()=>{panel.hidden=true;open.hidden=false;go.hidden=false;cancel.textContent='Cancel';msg.textContent=''};
+  go.onclick=async()=>{
+    lockControls(true);go.disabled=true;cancel.hidden=true;input.disabled=true;
+    msg.className='job';msg.textContent='Starting…';bar.hidden=false;bar.removeAttribute('value');
+    try{
+      const job=await api('/api/plex/playlists',{method:'POST',body:JSON.stringify(
+        {machine_identifier:server.machine_identifier,library_key:lib.key,title:input.value})});
+      if(await watchJob(job.job_id,bar,msg)){go.hidden=true;cancel.textContent='Close'}
+    }catch(e){bar.hidden=true;msg.className='job error';msg.textContent=e.message}
+    finally{lockControls(false);go.disabled=false;cancel.hidden=false;input.disabled=false}
+  };
+  li.append(row,panel);
+  return li;
 }
 
 async function loadServers(){
