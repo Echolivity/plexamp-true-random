@@ -17,6 +17,12 @@ Early development. The current milestone includes:
 
 This is a companion application, not a Plexamp modification or a replacement for Plex Media Server.
 
+## Start the app (Windows)
+
+Double-click **`Start Plexamp True Random.bat`** in the project folder. It updates to the latest version (if Git is installed), sets up Python on first run, starts the app and opens it in your browser. Keep its window open while you use the app; close it to stop. If the app is already running, it just opens the browser and never stops a running copy, which may be creating a playlist.
+
+To start it from your desktop, right-click the file and choose **Send to → Desktop (create shortcut)**.
+
 ## Windows quick start
 
 Requires Python 3.11 or newer.
