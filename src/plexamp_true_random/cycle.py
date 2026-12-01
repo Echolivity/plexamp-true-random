@@ -26,13 +26,8 @@ Details:
 """
 from __future__ import annotations
 
-import json
-import os
-import re
-import secrets
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,24 +42,14 @@ from .playlist import (
     write_and_verify,
 )
 from .randomizer import RandBelow, shuffle_tracks
+from .storage import JsonRecords, default_data_dir, new_id
+from .storage import now as _now
+
+__all__ = ["MAX_CYCLE_SIZE", "Cycle", "CycleStore", "advance_cycle", "default_data_dir", "start_cycle"]
 
 MAX_CYCLE_SIZE = 50_000
-_CYCLE_ID = re.compile(r"[0-9a-f]{8}")
 
 FiltersFactory = Callable[[], Awaitable[Sequence[tuple[str, str]]]]
-
-
-def default_data_dir() -> Path:
-    """%APPDATA%\\PlexampTrueRandom on Windows; PTR_DATA_DIR overrides it."""
-    override = os.environ.get("PTR_DATA_DIR")
-    if override:
-        return Path(override)
-    base = os.environ.get("APPDATA") or str(Path.home() / ".local" / "share")
-    return Path(base) / "PlexampTrueRandom"
-
-
-def _now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 @dataclass
@@ -105,38 +90,20 @@ class Cycle:
 class CycleStore:
     def __init__(self, root: Path) -> None:
         self.root = root
-
-    def _path(self, cycle_id: str) -> Path:
-        if not _CYCLE_ID.fullmatch(cycle_id):
-            raise KeyError(cycle_id)
-        return self.root / "cycles" / f"{cycle_id}.json"
+        self._records = JsonRecords(root, "cycles")
 
     def save(self, cycle: Cycle) -> None:
-        path = self._path(cycle.id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(asdict(cycle), separators=(",", ":")), encoding="utf-8")
-        os.replace(temporary, path)  # never leave a half-written cycle behind
+        self._records.write(cycle.id, asdict(cycle))
 
     def load(self, cycle_id: str) -> Cycle:
-        try:
-            data = json.loads(self._path(cycle_id).read_text(encoding="utf-8"))
-        except FileNotFoundError as exc:
-            raise KeyError(cycle_id) from exc
-        return Cycle(**data)
+        return Cycle(**self._records.read(cycle_id))
 
     def list(self) -> list[Cycle]:
-        folder = self.root / "cycles"
-        if not folder.is_dir():
-            return []
-        cycles = [self.load(p.stem) for p in folder.glob("*.json") if _CYCLE_ID.fullmatch(p.stem)]
+        cycles = [self.load(i) for i in self._records.ids()]
         return sorted(cycles, key=lambda c: c.updated_at, reverse=True)
 
     def delete(self, cycle_id: str) -> None:
-        try:
-            self._path(cycle_id).unlink()
-        except FileNotFoundError as exc:
-            raise KeyError(cycle_id) from exc
+        self._records.delete(cycle_id)
 
 
 @dataclass(frozen=True)
@@ -235,7 +202,7 @@ async def start_cycle(
     report = on_progress or (lambda _: None)
     order = await _shuffled_order(client, library_key, filters, randbelow, report)
     cycle = Cycle(
-        id=secrets.token_hex(4),
+        id=new_id(),
         machine_identifier=machine_identifier,
         library_key=library_key,
         title=title,

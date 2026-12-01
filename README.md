@@ -8,7 +8,7 @@ A Windows-first companion application for creating genuinely randomized, ordered
 
 ## Status
 
-Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (141 tests) running against a simulated Plex server.
+Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (150 tests) running against a simulated Plex server.
 
 **Verified on a real Plex server**
 - Plex sign-in, server discovery and library listing.
@@ -25,6 +25,7 @@ Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Me
 - Reconnecting to a running job after a page reload.
 - Stopping a running job.
 - Rolling cycles.
+- Presets.
 
 **Not yet tested**
 - The double-click Windows launcher.
@@ -47,6 +48,14 @@ This is a companion application, not a Plexamp modification or a replacement for
 6. Play it in Plexamp.
 
 A running job can be stopped at any time. Tracks already written stay in Plex; nothing is deleted.
+
+## Presets
+
+*Tested in simulation only.*
+
+When creating a playlist, tick **Save these settings as a preset you can refresh in one tap**. The preset remembers the library, filters, how many tracks and spacing, and the playlist it made, with a plain-English summary such as "Mood is Bittersweet · 25 tracks · artist spacing 3".
+
+Under **Presets**, **Refresh** shuffles again with the same settings and replaces the tracks in the same playlist; it works from the PC or a paired phone. If the playlist was deleted in Plex, a new one is made; if it's no longer marked as made by this app, the refresh is refused. Presets are stored in `%APPDATA%\PlexampTrueRandom\presets` (no secrets). **Remove** forgets a preset on this PC; its playlist stays in Plex. Rolling cycles are saved automatically, so they don't need a preset.
 
 ## Rolling cycles
 

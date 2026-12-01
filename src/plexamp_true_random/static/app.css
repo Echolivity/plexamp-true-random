@@ -72,3 +72,5 @@ progress{width:100%;height:6px;appearance:none;border:0;border-radius:99px;overf
 .cycle-acts{display:flex;gap:8px;flex-wrap:wrap}
 .cycle-meter{height:4px}
 .phone-mode .cycle-remove{display:none!important}
+.phone-mode .preset-remove{display:none!important}
+.create .choice input[type=checkbox]{accent-color:var(--amber);width:16px;height:16px;margin:0}

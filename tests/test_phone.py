@@ -109,6 +109,8 @@ def test_device_limit_and_removal():
         ("/docs", False), ("/openapi.json", False), ("/api/plex/servers/abc/other", False),
         ("/api/cycles", True), ("/api/cycles/0000abcd/next", True), ("/api/cycles/0000abcd", False),
         ("/api/plex/playlists/jobs/x/cancel", True),
+        ("/api/presets", True), ("/api/presets/0000abcd/run", True), ("/api/presets/0000abcd", False),
+        ("/api/presets/0000abcd/next", False), ("/api/cycles/0000abcd/run", False),
     ],
 )
 def test_phone_route_allowlist(path, allowed):
