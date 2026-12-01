@@ -6,21 +6,25 @@ import base64
 import secrets
 from dataclasses import asdict, dataclass, field, fields
 from datetime import date
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from .playlist import (
+    APP_MARKER,
     EmptyLibraryError,
+    PlaylistOptions,
     PlaylistVerificationError,
     Progress,
+    Spacing,
     create_shuffled_playlist,
 )
 from .plex.auth import PlexDeviceKey, PlexPin, PlexPinClient
 from .plex.client import PlexClient, PlexError
 from .plex.discovery import PlexServerResource, discover_servers, rank_connections
+from .plex.filters import FilterError, FilterSchema, compile_filters
 from .secure_store import WindowsCredentialStore
 
 app = FastAPI(
@@ -160,6 +164,7 @@ class _PlaylistJob:
     error: str | None = None
     playlist_key: str | None = None
     track_count: int | None = None
+    replaced: bool = False
     task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
@@ -173,6 +178,39 @@ class PlaylistRequest(BaseModel):
     machine_identifier: str = Field(min_length=1, max_length=100)
     library_key: str = Field(pattern=r"^[0-9]+$", max_length=20)
     title: str = Field(default="", max_length=200)
+    filters: dict[str, Any] | None = None
+    limit: int | None = Field(default=None, ge=1, le=10_000_000)
+    spacing: Literal["artist", "album"] | None = None
+    spacing_window: int = Field(default=3, ge=1, le=50)
+    replace_playlist_key: str | None = Field(default=None, pattern=r"^[0-9]+$", max_length=20)
+
+
+class FilterCountRequest(BaseModel):
+    filters: dict[str, Any] | None = None
+
+
+MachineId = Annotated[str, Path(min_length=1, max_length=100)]
+SectionKey = Annotated[str, Path(pattern=r"^[0-9]+$", max_length=20)]
+
+_schemas: dict[tuple[str, str], FilterSchema] = {}
+_choices: dict[tuple[str, str], list[dict[str, str]]] = {}
+
+
+def _server_and_token(machine_identifier: str) -> tuple[PlexServerResource, str]:
+    server = _servers.get(machine_identifier)
+    if server is None:
+        raise HTTPException(status_code=404, detail="Server not discovered in this session; reconnect to Plex")
+    token = _credential_store().get_secret(f"server-token:{machine_identifier}")
+    if not token:
+        raise HTTPException(status_code=401, detail="Server access token is not stored")
+    return server, token
+
+
+async def _schema_for(client: PlexClient, machine_identifier: str, section_key: str) -> FilterSchema:
+    cache_key = (machine_identifier, section_key)
+    if cache_key not in _schemas:
+        _schemas[cache_key] = await client.filter_schema(section_key)
+    return _schemas[cache_key]
 
 
 async def _open_verified_client(server: PlexServerResource, token: str) -> PlexClient:
@@ -196,7 +234,7 @@ async def _open_verified_client(server: PlexServerResource, token: str) -> PlexC
 
 
 async def _run_playlist_job(
-    job: _PlaylistJob, server: PlexServerResource, token: str, library_key: str
+    job: _PlaylistJob, server: PlexServerResource, token: str, request: PlaylistRequest
 ) -> None:
     def on_progress(progress: Progress) -> None:
         job.stage, job.done, job.total = progress.stage, progress.done, progress.total
@@ -205,20 +243,34 @@ async def _run_playlist_job(
         job.stage = "connecting"
         client = await _open_verified_client(server, token)
         async with client:
+            filters: list[tuple[str, str]] = []
+            if request.filters and request.filters.get("rules"):
+                schema = await _schema_for(client, server.machine_identifier, request.library_key)
+                filters = compile_filters(request.filters, schema)
+            options = PlaylistOptions(
+                filters=filters,
+                limit=request.limit,
+                spacing=Spacing(request.spacing, request.spacing_window) if request.spacing else None,
+                replace_playlist_key=request.replace_playlist_key,
+            )
             result = await create_shuffled_playlist(
                 client,
                 machine_identifier=server.machine_identifier,
-                library_key=library_key,
+                library_key=request.library_key,
                 title=job.title,
+                options=options,
                 on_progress=on_progress,
             )
         job.playlist_key, job.track_count = result.playlist_key, result.track_count
+        job.title, job.replaced = result.title, bool(request.replace_playlist_key)
         job.status, job.stage = "done", "done"
     except PlaylistVerificationError as exc:
         job.playlist_key = exc.playlist_key
         job.status, job.error = "failed", f"{exc} The playlist was left in Plex for you to check."
     except EmptyLibraryError:
-        job.status, job.error = "failed", "This library has no tracks."
+        filtered = bool(request.filters and request.filters.get("rules"))
+        job.status = "failed"
+        job.error = "No tracks match these filters." if filtered else "This library has no tracks."
     except (PlexError, ValueError) as exc:
         job.status, job.error = "failed", str(exc)
     except Exception as exc:  # noqa: BLE001 - report any failure to the page instead of hanging
@@ -229,18 +281,82 @@ async def _run_playlist_job(
 async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
     if any(job.status == "running" for job in _jobs.values()):
         raise HTTPException(status_code=409, detail="A playlist is already being created")
-    server = _servers.get(request.machine_identifier)
-    if server is None:
-        raise HTTPException(status_code=404, detail="Server not discovered in this session; reconnect to Plex")
-    token = _credential_store().get_secret(f"server-token:{request.machine_identifier}")
-    if not token:
-        raise HTTPException(status_code=401, detail="Server access token is not stored")
+    server, token = _server_and_token(request.machine_identifier)
 
     title = request.title.strip() or f"True Random {date.today().isoformat()}"
     job = _PlaylistJob(job_id=secrets.token_urlsafe(8), title=title)
     _jobs[job.job_id] = job
-    job.task = asyncio.create_task(_run_playlist_job(job, server, token, request.library_key))
+    job.task = asyncio.create_task(_run_playlist_job(job, server, token, request))
     return job.public()
+
+
+@app.get("/api/plex/libraries/{machine_identifier}/{section_key}/filters")
+async def library_filters(machine_identifier: MachineId, section_key: SectionKey) -> dict[str, Any]:
+    """Track filter fields and operators supported by this library."""
+    server, token = _server_and_token(machine_identifier)
+    try:
+        async with await _open_verified_client(server, token) as client:
+            schema = await _schema_for(client, machine_identifier, section_key)
+    except FilterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except PlexError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return schema.public()
+
+
+@app.get("/api/plex/libraries/{machine_identifier}/{section_key}/choices")
+async def filter_field_choices(
+    machine_identifier: MachineId,
+    section_key: SectionKey,
+    field: Annotated[str, Query(min_length=1, max_length=100)],
+) -> list[dict[str, str]]:
+    """Possible values for a tag field, such as the library's genres."""
+    server, token = _server_and_token(machine_identifier)
+    try:
+        async with await _open_verified_client(server, token) as client:
+            schema = await _schema_for(client, machine_identifier, section_key)
+            filter_field = schema.field(field)
+            if filter_field is None or filter_field.choices_path is None:
+                raise HTTPException(status_code=404, detail="This field has no list of values")
+            cache_key = (machine_identifier, filter_field.choices_path)
+            if cache_key not in _choices:
+                pairs = await client.filter_choices(filter_field.choices_path)
+                _choices[cache_key] = [{"key": k, "title": t} for k, t in pairs]
+    except PlexError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return _choices[cache_key]
+
+
+@app.post("/api/plex/libraries/{machine_identifier}/{section_key}/count")
+async def count_matching_tracks(
+    machine_identifier: MachineId, section_key: SectionKey, request: FilterCountRequest
+) -> dict[str, int]:
+    server, token = _server_and_token(machine_identifier)
+    try:
+        async with await _open_verified_client(server, token) as client:
+            schema = await _schema_for(client, machine_identifier, section_key)
+            count = await client.count_tracks(section_key, compile_filters(request.filters, schema))
+    except FilterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except PlexError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"count": count}
+
+
+@app.get("/api/plex/servers/{machine_identifier}/playlists")
+async def replaceable_playlists(machine_identifier: MachineId) -> list[dict[str, Any]]:
+    """Ordinary audio playlists this app made, which it may replace."""
+    server, token = _server_and_token(machine_identifier)
+    try:
+        async with await _open_verified_client(server, token) as client:
+            playlists = await client.list_audio_playlists()
+    except PlexError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return [
+        {"key": p.rating_key, "title": p.title, "leaf_count": p.leaf_count}
+        for p in playlists
+        if not p.smart and p.summary.startswith(APP_MARKER)
+    ]
 
 
 @app.get("/api/plex/playlists/active")
@@ -339,7 +455,27 @@ button.ghost{background:transparent;color:var(--muted);min-height:34px;padding:0
 button.small{min-height:34px;padding:0 12px;font-size:.9rem}
 .create{margin-top:12px;display:grid;gap:12px}
 .create label{display:grid;gap:6px;font-size:.9rem;color:var(--muted)}
-.create input{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:0 12px;min-height:42px;width:100%}
+.create input[type=text],.create input[type=number],.create select{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:0 10px;min-height:40px;width:100%;min-width:0}
+.create .choice{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--text);font-size:.95rem}
+.create .choice input[type=number]{width:96px;min-height:34px}
+.create .choice input[type=radio]{accent-color:var(--accent);margin:0}
+.section-title{margin:6px 0 0;font-size:.75rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.form{display:grid;gap:10px}
+.opts{display:grid;gap:8px}
+.group{display:grid;gap:10px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--surface)}
+.group.nested{background:var(--surface-2)}
+.group-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--muted);font-size:.9rem}
+.group-head select{width:auto!important;min-height:34px!important}
+.rules{display:grid;gap:8px}
+.rules:empty{display:none}
+.rule{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(9.5em,1fr) minmax(0,1.1fr) auto;gap:6px;align-items:center}
+.rule select,.rule input[type=text],.rule input[type=number]{font-size:.92rem;padding:0 8px}
+.rule .value{display:block;min-width:0}
+@media (max-width:600px){.rule{grid-template-columns:1fr 1fr}.rule .value{grid-column:1 / 2}}
+.inline-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button.icon{width:34px;padding:0}
+.note{margin:0;font-size:.85rem;color:var(--muted)}
+.note.error{color:var(--err)}
 progress{width:100%;height:8px;appearance:none;border:0;border-radius:99px;overflow:hidden;background:var(--border)}
 progress::-webkit-progress-bar{background:var(--border)}
 progress::-webkit-progress-value{background:var(--accent);border-radius:99px}
@@ -449,7 +585,7 @@ function renderServers(servers){
 }
 
 const STAGES={starting:'Starting',connecting:'Connecting to your server',loading:'Loading tracks',
-  shuffling:'Shuffling',creating:'Adding tracks to Plex',verifying:'Checking the order in Plex'};
+  shuffling:'Shuffling',clearing:'Clearing the old playlist',creating:'Adding tracks to Plex',verifying:'Checking the order in Plex'};
 function fmt(n){return Number(n).toLocaleString()}
 function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
 function lockControls(on){
@@ -467,7 +603,8 @@ async function watchJob(id,bar,msg){
     const j=await api('/api/plex/playlists/jobs/'+encodeURIComponent(id));
     if(j.status==='done'){
       bar.hidden=true;msg.className='job ok';
-      msg.textContent='Created “'+j.title+'” with '+fmt(j.track_count)+' tracks in verified random order. Find it under Playlists in Plexamp.';
+      msg.textContent=(j.replaced?'Replaced the tracks in “':'Created “')+j.title+'” with '+fmt(j.track_count)+
+        ' tracks in verified random order. Find it under Playlists in Plexamp.';
       return true;
     }
     if(j.status==='failed'){bar.hidden=true;msg.className='job error';msg.textContent=j.error||'Playlist creation failed.';return}
@@ -476,31 +613,205 @@ async function watchJob(id,bar,msg){
     await sleep(1000);
   }
 }
+const schemaCache={},choiceCache={};
+const FIELD_GROUPS={track:'Track',album:'Album',artist:'Artist'};
+let uid=0;
+function libPath(server,lib){return '/api/plex/libraries/'+encodeURIComponent(server.machine_identifier)+'/'+encodeURIComponent(lib.key)}
+function cached(cache,key,load){return cache[key]||(cache[key]=load().catch(e=>{delete cache[key];throw e}))}
+function schemaFor(server,lib){return cached(schemaCache,server.machine_identifier+'/'+lib.key,()=>api(libPath(server,lib)+'/filters'))}
+function choicesFor(server,lib,field){
+  return cached(choiceCache,server.machine_identifier+'/'+lib.key+'/'+field,
+    ()=>api(libPath(server,lib)+'/choices?field='+encodeURIComponent(field)));
+}
+function opt(value,text){const o=el('option',null,text);o.value=value;return o}
+function numInput(placeholder){const i=el('input');i.type='number';i.step='any';if(placeholder)i.placeholder=placeholder;return i}
+function textInput(placeholder){const i=el('input');i.type='text';if(placeholder)i.placeholder=placeholder;return i}
+function required(input,field){if(!input.value.trim())throw new Error(field.title+' needs a value')}
+function radio(name,value,checked,text){
+  const label=el('label','choice'),input=el('input');
+  input.type='radio';input.name=name;input.value=value;input.checked=checked;
+  label.append(input,document.createTextNode(text));
+  return {label,input};
+}
+
+function valueInput(ctx,field){
+  const box=el('span','value');let get;
+  if(field.type==='tag'){
+    const input=textInput('Loading…'),list=el('datalist');
+    list.id='choices'+(++uid);input.setAttribute('list',list.id);input.setAttribute('aria-label',field.title);
+    let choices=[];
+    choicesFor(ctx.server,ctx.lib,field.key).then(c=>{
+      choices=c;input.placeholder='Type or pick…';
+      list.replaceChildren(...c.map(x=>opt(x.title,x.title)));
+    }).catch(()=>{input.placeholder='Couldn’t load values'});
+    box.append(input,list);
+    get=()=>{
+      const wanted=input.value.trim().toLowerCase();
+      const hit=choices.find(x=>x.title.toLowerCase()===wanted);
+      if(!hit)throw new Error('Choose a value for '+field.title+' from the list');
+      return hit.key;
+    };
+  }else if(field.type==='boolean'){
+    const select=el('select');select.append(opt('1','yes'),opt('0','no'));box.append(select);get=()=>select.value;
+  }else if(field.type==='integer'&&field.sub_type==='rating'){
+    const select=el('select');
+    for(let n=1;n<=5;n++)select.append(opt(String(n*2),n+(n===1?' star':' stars')));
+    box.append(select);get=()=>select.value;
+  }else if(field.type==='integer'&&/duration$/i.test(field.key)){
+    const input=numInput('minutes');box.append(input);
+    get=()=>{required(input,field);return String(Math.round(Number(input.value)*60000))};
+  }else if(field.type==='integer'){
+    const input=numInput('');box.append(input);get=()=>{required(input,field);return input.value.trim()};
+  }else{
+    const input=textInput(field.type==='date'?'2024-05-31 or 30d':'');
+    if(field.type==='date')input.title='A date (YYYY-MM-DD), or a period such as 30d, 6mon or 2y';
+    box.append(input);get=()=>{required(input,field);return input.value.trim()};
+  }
+  box.querySelectorAll('input,select').forEach(x=>{if(!x.getAttribute('aria-label'))x.setAttribute('aria-label',field.title)});
+  return {box,get};
+}
+
+function ruleRow(ctx){
+  const row=el('div','rule'),fieldSel=el('select'),opSel=el('select');
+  fieldSel.setAttribute('aria-label','Field');opSel.setAttribute('aria-label','Condition');
+  const grouped={};
+  ctx.schema.fields.forEach(f=>{const g=FIELD_GROUPS[f.key.split('.')[0]]||'Other';(grouped[g]=grouped[g]||[]).push(f)});
+  Object.keys(grouped).forEach(g=>{const og=el('optgroup');og.label=g;grouped[g].forEach(f=>og.append(opt(f.key,f.title)));fieldSel.append(og)});
+  const remove=el('button','ghost small icon','×');remove.type='button';remove.setAttribute('aria-label','Remove rule');
+  row.append(fieldSel,opSel,remove);
+  let value=null;
+  function render(){
+    const field=ctx.schema.fields.find(f=>f.key===fieldSel.value);
+    opSel.replaceChildren(...(ctx.schema.operators[field.type]||[]).map(o=>opt(o.key,o.title)));
+    const next=valueInput(ctx,field);
+    if(value)value.box.replaceWith(next.box);else row.insertBefore(next.box,remove);
+    value=next;
+  }
+  fieldSel.onchange=render;remove.onclick=()=>row.remove();
+  render();
+  row.getTree=()=>({field:fieldSel.value,operator:opSel.value,values:[value.get()]});
+  return row;
+}
+
+function groupBox(ctx,nested){
+  const box=el('div',nested?'group nested':'group'),head=el('div','group-head');
+  const match=el('select');match.append(opt('all','all'),opt('any','any'));match.setAttribute('aria-label','Match');
+  head.append(el('span',null,'Match'),match,el('span',null,nested?'of the rules in this group':'of these rules'));
+  const rules=el('div','rules'),acts=el('div','inline-actions');
+  const addRule=el('button','secondary small','+ Rule');addRule.type='button';
+  addRule.onclick=()=>rules.append(ruleRow(ctx));
+  acts.append(addRule);
+  if(nested){
+    const drop=el('button','ghost small','Remove group');drop.type='button';drop.onclick=()=>box.remove();acts.append(drop);
+  }else{
+    const addGroup=el('button','secondary small','+ Group');addGroup.type='button';
+    addGroup.onclick=()=>{const g=groupBox(ctx,true);rules.append(g);g.addRule()};
+    acts.append(addGroup);
+  }
+  box.append(head,rules,acts);
+  box.addRule=()=>addRule.click();
+  box.getTree=()=>({match:match.value,rules:[...rules.children].map(c=>c.getTree()).filter(t=>!t.rules||t.rules.length)});
+  return box;
+}
+
 function libraryItem(server,lib){
   const li=el('li','lib'),row=el('div','lib-row');
   const open=el('button','secondary small','Create shuffled playlist');open.dataset.lock='';
   row.append(el('span','lib-name',lib.title),open);
   const panel=el('div','create');panel.hidden=true;
-  const label=el('label',null,'Playlist name'),input=el('input');
-  input.type='text';input.maxLength=200;
-  input.value='True Random · '+lib.title+' · '+new Date().toLocaleDateString();
-  label.append(input);
+  const form=el('div','form');
+
+  // Filters
+  const filtersBox=el('div','opts');filtersBox.append(el('p','note','Loading filters…'));
+  let top=null;
+  const treeOrNull=()=>{if(!top)return null;const t=top.getTree();return t.rules.length?t:null};
+  const countBtn=el('button','ghost small','Count matching tracks'),countOut=el('span','note');countBtn.type='button';
+  countBtn.onclick=async()=>{
+    countOut.className='note';countOut.textContent='Counting…';
+    try{
+      const r=await api(libPath(server,lib)+'/count',{method:'POST',body:JSON.stringify({filters:treeOrNull()})});
+      countOut.textContent=fmt(r.count)+(r.count===1?' track matches':' tracks match');
+    }catch(e){countOut.className='note error';countOut.textContent=e.message}
+  };
+  const countRow=el('div','inline-actions');countRow.append(countBtn,countOut);
+
+  // Size
+  const sizeName='size'+(++uid),allR=radio(sizeName,'all',true,'All matching tracks');
+  const sampleR=radio(sizeName,'sample',false,'A random sample of');
+  const sizeIn=numInput('');sizeIn.value='1000';sizeIn.min='1';sizeIn.step='1';sizeIn.setAttribute('aria-label','Number of tracks');
+  sizeIn.onfocus=()=>{sampleR.input.checked=true};
+  sampleR.label.append(sizeIn,document.createTextNode('tracks'));
+  const sizeBox=el('div','opts');sizeBox.append(allR.label,sampleR.label);
+
+  // Spacing
+  const spacingSel=el('select');spacingSel.setAttribute('aria-label','Spacing');
+  spacingSel.append(opt('','Pure random order'),opt('artist','Keep the same artist apart'),opt('album','Keep the same album apart'));
+  const windowIn=numInput('');windowIn.value='3';windowIn.min='1';windowIn.max='50';windowIn.step='1';windowIn.setAttribute('aria-label','Minimum gap in tracks');
+  const windowLabel=el('label','choice');windowLabel.append(document.createTextNode('with at least'),windowIn,document.createTextNode('other tracks in between'));
+  const spacingNote=el('p','note','Spacing makes the order slightly less random: a track is moved later only when it would play too soon.');
+  windowLabel.hidden=spacingNote.hidden=true;
+  spacingSel.onchange=()=>{windowLabel.hidden=spacingNote.hidden=!spacingSel.value};
+  const spacingBox=el('div','opts');spacingBox.append(spacingSel,windowLabel,spacingNote);
+
+  // Target playlist
   const go=el('button',null,'Create playlist'),cancel=el('button','ghost','Cancel'),acts=el('div','actions');
+  const targetName='target'+(++uid),newR=radio(targetName,'new',true,'Create a new playlist');
+  const replaceR=radio(targetName,'replace',false,'Replace a playlist made by this app');
+  const nameLabel=el('label',null,'Playlist name'),input=textInput('');input.maxLength=200;
+  input.value='True Random · '+lib.title+' · '+new Date().toLocaleDateString();nameLabel.append(input);
+  const replaceSel=el('select');replaceSel.hidden=true;replaceSel.setAttribute('aria-label','Playlist to replace');
+  const replaceNote=el('p','note','It keeps its name, and Plexamp pins and downloads keep pointing to it.');replaceNote.hidden=true;
+  newR.input.onchange=()=>{replaceSel.hidden=replaceNote.hidden=true;nameLabel.hidden=false;go.textContent='Create playlist'};
+  replaceR.input.onchange=async()=>{
+    nameLabel.hidden=true;go.textContent='Replace playlist';replaceSel.hidden=replaceNote.hidden=false;replaceSel.replaceChildren(opt('','Loading…'));
+    try{
+      const lists=await api('/api/plex/servers/'+encodeURIComponent(server.machine_identifier)+'/playlists');
+      replaceSel.replaceChildren(...(lists.length?lists.map(x=>opt(x.key,x.title+' ('+fmt(x.leaf_count||0)+' tracks)'))
+        :[opt('','No playlists made by this app yet')]));
+    }catch(e){replaceSel.replaceChildren(opt('',e.message))}
+  };
+  const targetBox=el('div','opts');targetBox.append(newR.label,nameLabel,replaceR.label,replaceSel,replaceNote);
+
+  form.append(el('p','section-title','Filters'),filtersBox,el('p','section-title','How many'),sizeBox,
+    el('p','section-title','Order'),spacingBox,el('p','section-title','Playlist'),targetBox);
+
   acts.append(go,cancel);
   const bar=el('progress');bar.hidden=true;
   const msg=el('p','job');msg.setAttribute('aria-live','polite');
-  panel.append(label,acts,bar,msg);
-  open.onclick=()=>{panel.hidden=false;open.hidden=true;input.focus();input.select()};
+  panel.append(form,acts,bar,msg);
+
+  open.onclick=()=>{
+    panel.hidden=false;open.hidden=true;
+    if(top)return;
+    schemaFor(server,lib).then(schema=>{
+      top=groupBox({server,lib,schema},false);
+      filtersBox.replaceChildren(top,el('p','note','With no rules, every track in the library is included.'),countRow);
+    }).catch(e=>{
+      filtersBox.replaceChildren(el('p','note error','Couldn’t load filters: '+e.message+'. You can still shuffle the whole library.'));
+    });
+  };
   cancel.onclick=()=>{panel.hidden=true;open.hidden=false;go.hidden=false;cancel.textContent='Cancel';msg.textContent=''};
   go.onclick=async()=>{
-    lockControls(true);go.disabled=true;cancel.hidden=true;input.disabled=true;
+    let body;
+    try{
+      const replacing=replaceR.input.checked;
+      if(replacing&&!replaceSel.value)throw new Error('Choose a playlist to replace');
+      const limit=sampleR.input.checked?parseInt(sizeIn.value,10):null;
+      if(sampleR.input.checked&&!(limit>=1))throw new Error('Enter how many tracks to pick');
+      const gap=parseInt(windowIn.value,10);
+      if(spacingSel.value&&!(gap>=1&&gap<=50))throw new Error('The gap must be between 1 and 50 tracks');
+      body={machine_identifier:server.machine_identifier,library_key:lib.key,title:input.value,filters:treeOrNull(),
+        limit,spacing:spacingSel.value||null,spacing_window:spacingSel.value?gap:3,
+        replace_playlist_key:replacing?replaceSel.value:null};
+      if(replacing&&!confirm('Replace every track in '+replaceSel.selectedOptions[0].textContent+'? This can’t be undone.'))return;
+    }catch(e){msg.className='job error';msg.textContent=e.message;return}
+    lockControls(true);form.inert=true;go.disabled=true;cancel.hidden=true;
     msg.className='job';msg.textContent='Starting…';bar.hidden=false;bar.removeAttribute('value');
     try{
-      const job=await api('/api/plex/playlists',{method:'POST',body:JSON.stringify(
-        {machine_identifier:server.machine_identifier,library_key:lib.key,title:input.value})});
+      const job=await api('/api/plex/playlists',{method:'POST',body:JSON.stringify(body)});
       if(await watchJob(job.job_id,bar,msg)){go.hidden=true;cancel.textContent='Close'}
     }catch(e){bar.hidden=true;msg.className='job error';msg.textContent=e.message}
-    finally{lockControls(false);go.disabled=false;cancel.hidden=false;input.disabled=false}
+    finally{lockControls(false);form.inert=false;go.disabled=false;cancel.hidden=false}
   };
   li.append(row,panel);
   return li;

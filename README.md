@@ -13,6 +13,7 @@ Early development. The current milestone includes:
 - Music-library section discovery after a server connection is verified.
 - Unbiased Fisher–Yates shuffling of every track in a library, using cryptographically secure randomness.
 - Creation of an ordinary Plex playlist in that shuffled order, with a read-back check that Plex stored the exact order. Tested against a simulated server only so far.
+- Filters built on the page from the fields your Plex server supports (track, album and artist fields; AND/OR groups), a random sample of N tracks, optional artist or album spacing, and replacing the tracks of a playlist this app made earlier.
 
 This is a companion application, not a Plexamp modification or a replacement for Plex Media Server.
 

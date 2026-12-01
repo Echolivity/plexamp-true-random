@@ -2,7 +2,7 @@
 import time
 
 import pytest
-from fake_plex import FakePlexServer
+from fake_plex import FakePlexServer, FakeTrack
 from fastapi.testclient import TestClient
 
 from plexamp_true_random import main
@@ -48,6 +48,8 @@ def plex_setup(monkeypatch):
     )
     monkeypatch.setattr(main, "_servers", {server.machine_identifier: server})
     monkeypatch.setattr(main, "_jobs", {})
+    monkeypatch.setattr(main, "_schemas", {})
+    monkeypatch.setattr(main, "_choices", {})
     monkeypatch.setattr(
         main, "_store", MemoryStore({f"server-token:{server.machine_identifier}": "server-token"})
     )
@@ -128,3 +130,63 @@ def test_active_job_endpoint_reports_only_running_jobs(plex_setup):
         job = client.get("/api/plex/playlists/active").json()["job"]
     assert job["job_id"] == "now"
     assert (job["stage"], job["done"], job["total"]) == ("creating", 400, 1000)
+
+
+def test_filter_schema_choices_and_count_endpoints(plex_setup):
+    plex_setup.rich_tracks = [
+        FakeTrack(str(i), genres=("11",) if i < 30 else ("12",), year=1970 + i) for i in range(60)
+    ]
+    with TestClient(app) as client:
+        schema = client.get("/api/plex/libraries/abc123/7/filters").json()
+        choices = client.get("/api/plex/libraries/abc123/7/choices", params={"field": "album.genre"})
+        no_choices = client.get("/api/plex/libraries/abc123/7/choices", params={"field": "album.year"})
+        count = client.post("/api/plex/libraries/abc123/7/count", json={"filters": {"match": "all", "rules": [
+            {"field": "album.genre", "operator": "=", "values": ["11"]},
+            {"field": "album.year", "operator": ">>=", "values": ["1989"]},
+        ]}})
+        bad = client.post("/api/plex/libraries/abc123/7/count", json={"filters": {"match": "all", "rules": [
+            {"field": "album.year", "operator": "=", "values": ["soon"]},
+        ]}})
+        everything = client.post("/api/plex/libraries/abc123/7/count", json={"filters": None})
+        bad_section = client.get("/api/plex/libraries/abc123/x7/filters")
+    assert [f["key"] for f in schema["fields"]][:3] == ["track.title", "album.genre", "album.year"]
+    assert "choices_path" not in str(schema)
+    assert choices.json() == [{"key": "11", "title": "Rock"}, {"key": "12", "title": "Jazz"},
+                              {"key": "13", "title": "Dub"}]
+    assert no_choices.status_code == 404
+    assert count.json() == {"count": 10}  # genre 11 is years 1970-1999; after 1989 leaves 1990-1999
+    assert bad.status_code == 422 and "must be a number" in bad.json()["detail"]
+    assert everything.json() == {"count": 60}
+    assert bad_section.status_code == 422
+
+
+def test_playlist_job_with_filters_limit_spacing_and_replace(plex_setup):
+    plex_setup.rich_tracks = [
+        FakeTrack(str(1000 + i), artist=f"A{i % 9}", genres=("11",) if i % 2 else ("12",))
+        for i in range(300)
+    ]
+    plex_setup.playlists["777"] = ["1", "2"]
+    plex_setup.playlist_meta["777"] = {"title": "Mine", "summary": "hand made"}
+    body = {
+        "machine_identifier": "abc123", "library_key": "7", "title": "Odd rock",
+        "filters": {"match": "all", "rules": [{"field": "album.genre", "operator": "=", "values": ["11"]}]},
+        "limit": 100, "spacing": "artist", "spacing_window": 3,
+    }
+    with TestClient(app) as client:
+        job = wait_for_job(client, client.post("/api/plex/playlists", json=body).json()["job_id"])
+        assert job["status"] == "done", job
+        made = client.get("/api/plex/servers/abc123/playlists").json()
+        replaced = wait_for_job(client, client.post(
+            "/api/plex/playlists", json={**body, "limit": 20, "replace_playlist_key": job["playlist_key"]},
+        ).json()["job_id"])
+        refused = wait_for_job(client, client.post(
+            "/api/plex/playlists", json={**body, "replace_playlist_key": "777"},
+        ).json()["job_id"])
+    odd = {t.key for t in plex_setup.rich_tracks if t.genres == ("11",)}
+    stored = plex_setup.playlists[job["playlist_key"]]
+    assert replaced["status"] == "done" and replaced["playlist_key"] == job["playlist_key"]
+    assert replaced["replaced"] is True and replaced["title"] == "Odd rock"
+    assert len(stored) == 20 and set(stored) <= odd
+    assert made == [{"key": job["playlist_key"], "title": "Odd rock", "leaf_count": 100}]
+    assert refused["status"] == "failed" and "made by this app" in refused["error"]
+    assert plex_setup.playlists["777"] == ["1", "2"]

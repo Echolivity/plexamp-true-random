@@ -1,29 +1,38 @@
 """Create a truly shuffled Plex playlist and verify its order.
 
-Flow: enumerate every track in a music library, shuffle with Fisher-Yates,
-create an ordinary Plex playlist in batches, then read the playlist back and
-confirm Plex stored exactly the intended order. Nothing here talks to Plex
-except through the ``PlexClient`` methods it is given.
+Flow: enumerate the tracks in a music library (optionally filtered by Plex),
+shuffle with Fisher-Yates, optionally keep a random sample and space out
+artists or albums, write an ordinary Plex playlist in batches (new, or replacing
+the contents of one this app made), then read the playlist back and confirm
+Plex stored exactly the intended order. Nothing here talks to Plex except
+through the ``PlexClient`` methods it is given.
 """
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Hashable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
-from .plex.client import PlexPlaylist, PlexTrack
+from .plex.client import PlexError, PlexPlaylist, PlexTrack
 from .randomizer import RandBelow, shuffle_tracks
+from .spacing import space_out
 
 DEFAULT_BATCH_SIZE = 200
 """Rating keys per request. Keys travel in the request URL, so batches keep
 each URL to a few kilobytes even for libraries of hundreds of thousands of
 tracks."""
 
+APP_MARKER = "Made by Plexamp True Random."
+"""Stored as the summary of playlists this app creates. Only playlists carrying
+it can be replaced."""
+
 
 class PlaylistClient(Protocol):
     """The subset of ``PlexClient`` this module needs."""
 
-    def iter_tracks(self, library_key: str) -> AsyncIterator[PlexTrack]: ...
+    def iter_tracks(
+        self, library_key: str, filters: Sequence[tuple[str, str]] = ()
+    ) -> AsyncIterator[PlexTrack]: ...
 
     async def create_playlist(
         self, title: str, machine_identifier: str, rating_keys: Sequence[str]
@@ -34,6 +43,26 @@ class PlaylistClient(Protocol):
     ) -> None: ...
 
     def iter_playlist_item_keys(self, playlist_key: str) -> AsyncIterator[str]: ...
+
+    async def list_audio_playlists(self) -> list[PlexPlaylist]: ...
+
+    async def clear_playlist(self, playlist_key: str) -> None: ...
+
+    async def set_playlist_summary(self, playlist_key: str, summary: str) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Spacing:
+    by: Literal["artist", "album"]
+    window: int
+
+
+@dataclass(frozen=True, slots=True)
+class PlaylistOptions:
+    filters: Sequence[tuple[str, str]] = ()
+    limit: int | None = None
+    spacing: Spacing | None = None
+    replace_playlist_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +83,11 @@ class ShuffledPlaylist:
 
 
 class EmptyLibraryError(ValueError):
-    """The library has no tracks to put in a playlist."""
+    """No tracks matched, so there is nothing to put in a playlist."""
+
+
+class ReplaceRefusedError(ValueError):
+    """The playlist to replace is missing, smart, or was not made by this app."""
 
 
 class PlaylistVerificationError(RuntimeError):
@@ -76,6 +109,30 @@ def batches(items: Sequence[str], size: int) -> list[Sequence[str]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def spacing_key(track: PlexTrack, by: str) -> Hashable:
+    """Key for spacing. Tracks with unknown artist or album are never held back."""
+    if by == "album":
+        value: Hashable = track.album_key or (
+            (track.artist or "").casefold(), (track.album or "").casefold()
+        )
+        missing = not track.album_key and not track.album
+    else:
+        artist = track.track_artist or track.artist or ""
+        value, missing = artist.casefold(), not artist
+    return ("unknown", track.rating_key) if missing else value
+
+
+def find_replaceable(playlists: Sequence[PlexPlaylist], playlist_key: str) -> PlexPlaylist:
+    playlist = next((p for p in playlists if p.rating_key == playlist_key), None)
+    if playlist is None:
+        raise ReplaceRefusedError("The playlist to replace no longer exists")
+    if playlist.smart:
+        raise ReplaceRefusedError("Smart playlists cannot be replaced")
+    if not playlist.summary.startswith(APP_MARKER):
+        raise ReplaceRefusedError("Only playlists made by this app can be replaced")
+    return playlist
+
+
 def describe_mismatch(expected: Sequence[str], actual: Sequence[str]) -> str | None:
     """Return a short description of the first difference, or None if equal."""
     for index, (want, got) in enumerate(zip(expected, actual, strict=False)):
@@ -92,33 +149,60 @@ async def create_shuffled_playlist(
     machine_identifier: str,
     library_key: str,
     title: str,
+    options: PlaylistOptions | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     randbelow: RandBelow | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> ShuffledPlaylist:
-    """Shuffle every track in a library into a new, verified Plex playlist."""
+    """Shuffle matching tracks into a new or replaced, verified Plex playlist."""
+    options = options or PlaylistOptions()
     report = on_progress or (lambda _: None)
+    if options.limit is not None and options.limit < 1:
+        raise ValueError("limit must be at least 1")
+
+    target: PlexPlaylist | None = None
+    if options.replace_playlist_key:
+        target = find_replaceable(
+            await client.list_audio_playlists(), options.replace_playlist_key
+        )
 
     report(Progress("loading", 0, None))
     tracks: list[PlexTrack] = []
-    async for track in client.iter_tracks(library_key):
+    async for track in client.iter_tracks(library_key, options.filters):
         tracks.append(track)
         if len(tracks) % 1000 == 0:
             report(Progress("loading", len(tracks), None))
     if not tracks:
-        raise EmptyLibraryError("This library has no tracks")
-    total = len(tracks)
+        raise EmptyLibraryError("No tracks match")
 
-    report(Progress("shuffling", 0, total))
-    order = [track.rating_key for track in shuffle_tracks(tracks, randbelow=randbelow)]
+    report(Progress("shuffling", 0, len(tracks)))
+    shuffled = shuffle_tracks(tracks, randbelow=randbelow)
     del tracks
+    if options.limit is not None:
+        del shuffled[options.limit :]  # the first N of a uniform shuffle is a uniform sample
+    if options.spacing is not None:
+        by = options.spacing.by
+        shuffled = space_out(shuffled, lambda t: spacing_key(t, by), options.spacing.window)
+    order = [track.rating_key for track in shuffled]
+    del shuffled
+    total = len(order)
 
     chunks = batches(order, batch_size)
     report(Progress("creating", 0, total))
-    playlist = await client.create_playlist(title, machine_identifier, chunks[0])
-    added = len(chunks[0])
+    if target is None:
+        playlist = await client.create_playlist(title, machine_identifier, chunks[0])
+        try:
+            await client.set_playlist_summary(playlist.rating_key, APP_MARKER)
+        except PlexError:
+            pass  # the playlist is fine; it just won't be offered for replacing later
+        remaining = chunks[1:]
+        added = len(chunks[0])
+    else:
+        report(Progress("clearing", 0, total))
+        await client.clear_playlist(target.rating_key)
+        playlist, remaining, added = target, chunks, 0
     report(Progress("creating", added, total))
-    for chunk in chunks[1:]:
+    for chunk in remaining:
         await client.add_to_playlist(playlist.rating_key, machine_identifier, chunk)
         added += len(chunk)
         report(Progress("creating", added, total))
