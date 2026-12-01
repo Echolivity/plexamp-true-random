@@ -100,6 +100,13 @@ class FakePlexServer:
         if method == "GET" and path == f"/library/sections/{self.library_key}/genre":
             body = "".join(f'<Directory key="{k}" title="{t}"/>' for k, t in self.genres.items())
             return self._xml(f"<MediaContainer>{body}</MediaContainer>")
+        if method == "GET" and path.startswith("/library/metadata/"):
+            wanted = path.rsplit("/", 1)[1].split(",")
+            known = {t.key for t in self.all_tracks()}
+            found = [k for k in wanted if k in known]
+            if not found:
+                return httpx.Response(404)
+            return self._xml("<MediaContainer>" + "".join(f'<Track ratingKey="{k}"/>' for k in found) + "</MediaContainer>")
         if path == "/playlists":
             return self._playlists(method, params)
         parts = path.strip("/").split("/")

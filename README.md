@@ -8,7 +8,7 @@ A Windows-first companion application for creating genuinely randomized, ordered
 
 ## Status
 
-Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (125 tests) running against a simulated Plex server.
+Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (141 tests) running against a simulated Plex server.
 
 **Verified on a real Plex server**
 - Plex sign-in, server discovery and library listing.
@@ -23,6 +23,8 @@ Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Me
 - Keeping the same artist or album apart.
 - Creating playlists from a paired phone.
 - Reconnecting to a running job after a page reload.
+- Stopping a running job.
+- Rolling cycles.
 
 **Not yet tested**
 - The double-click Windows launcher.
@@ -43,6 +45,23 @@ This is a companion application, not a Plexamp modification or a replacement for
 4. Write an ordinary Plex audio playlist in that order, 200 tracks per request, or replace the tracks of one this app made.
 5. Read the playlist back and check that every position matches; if not, report it and leave the playlist for you to inspect.
 6. Play it in Plexamp.
+
+A running job can be stopped at any time. Tracks already written stay in Plex; nothing is deleted.
+
+## Rolling cycles
+
+*Tested in simulation only.*
+
+A whole-library playlist can take hours for Plex to build. A rolling cycle avoids that while keeping the no-repeat promise for the whole library:
+
+1. Under **How many**, choose **A rolling cycle of 1,000 tracks at a time** (or any batch size up to 50,000).
+2. The app shuffles every matching track once, saves that order on this PC, and fills a new playlist with the first batch.
+3. Each time you press **Next** under **Rolling cycles** (from the PC or a paired phone), the same playlist is refilled with the next batch. A 1,000-track batch should take seconds rather than hours, but that hasn't been measured on a real server yet.
+4. When every track has been used, the next refresh shuffles a new cycle from the library as it is then.
+
+Every track is used exactly once per cycle. Tracks deleted since the cycle began are skipped and the batch is topped up; tracks added join the next cycle. The last batch of a cycle may be shorter. A cycle moves on only after its batch is written and verified, so a failed refresh can be retried. Spacing and replacing aren't available for cycles.
+
+The order is stored as Plex track IDs (no secrets) in `%APPDATA%\PlexampTrueRandom\cycles`. **Remove** forgets a cycle on this PC; its playlist stays in Plex.
 
 ## Start the app (Windows)
 

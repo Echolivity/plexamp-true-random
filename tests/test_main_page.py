@@ -201,3 +201,80 @@ def test_path_parameters_are_validated():
     with TestClient(app) as client:
         assert client.get("/api/plex/libraries/abc123/x7/filters").status_code == 422
         assert client.get("/api/plex/libraries/abc123/7..%2F/choices?field=a").status_code in {404, 422}
+
+
+# --- cancelling and rolling cycles ------------------------------------------------
+
+
+@pytest.fixture
+def cycle_store(monkeypatch, tmp_path):
+    from plexamp_true_random.cycle import CycleStore
+
+    store = CycleStore(tmp_path)
+    monkeypatch.setattr(main, "_cycles", store)
+    return store
+
+
+def test_a_running_job_can_be_cancelled(plex_setup, monkeypatch):
+    import asyncio as aio
+
+    import httpx
+
+    async def slow(request):
+        if request.method == "PUT" and request.url.path.endswith("/items"):
+            await aio.sleep(5)  # long enough that the job is always still running when cancelled
+        return plex_setup.handle(request)
+
+    monkeypatch.setattr(main, "PlexClient",
+                        lambda uri, token: PlexClient(uri, token, transport=httpx.MockTransport(slow)))
+    with TestClient(app) as client:
+        started = client.post("/api/plex/playlists",
+                              json={"machine_identifier": "abc123", "library_key": "7"}).json()
+        for _ in range(250):
+            job = client.get(f"/api/plex/playlists/jobs/{started['job_id']}").json()
+            if job["stage"] == "creating":
+                break
+            time.sleep(0.02)
+        assert job["stage"] == "creating", job
+        cancelled = client.post(f"/api/plex/playlists/jobs/{started['job_id']}/cancel").json()
+        again = client.post("/api/plex/playlists",
+                            json={"machine_identifier": "abc123", "library_key": "7"})
+    assert cancelled["status"] == "cancelled"
+    assert "nothing was deleted" in cancelled["error"]
+    assert 0 < len(plex_setup.playlists["9000"]) < 450  # partly written, left in place
+    assert again.status_code == 202  # the slot is free again
+
+
+def test_cancel_unknown_job(plex_setup):
+    with TestClient(app) as client:
+        assert client.post("/api/plex/playlists/jobs/nope/cancel").status_code == 404
+
+
+def test_rolling_cycle_through_the_api(plex_setup, cycle_store):
+    with TestClient(app) as client:
+        started = client.post("/api/plex/playlists", json={
+            "machine_identifier": "abc123", "library_key": "7", "title": "Rolling", "cycle_size": 200,
+        }).json()
+        first = wait_for_job(client, started["job_id"])
+        assert first["status"] == "done", first
+        assert (first["cycle_position"], first["cycle_total"], first["cycle_number"]) == (200, 450, 1)
+        listed = client.get("/api/cycles").json()
+        assert [(c["id"], c["position"], c["total"]) for c in listed] == [(first["cycle_id"], 200, 450)]
+        second = wait_for_job(client, client.post(f"/api/cycles/{first['cycle_id']}/next").json()["job_id"])
+        third = wait_for_job(client, client.post(f"/api/cycles/{first['cycle_id']}/next").json()["job_id"])
+        assert second["playlist_key"] == third["playlist_key"] == first["playlist_key"]
+        assert third["track_count"] == 50 and third["cycle_position"] == 450
+        assert client.delete(f"/api/cycles/{first['cycle_id']}").json() == {"removed": True}
+        assert client.get("/api/cycles").json() == []
+        assert client.post(f"/api/cycles/{first['cycle_id']}/next").status_code == 404
+        assert client.post("/api/cycles/../next").status_code in {404, 422}
+    assert len(plex_setup.playlists[first["playlist_key"]]) == 50  # the playlist itself stays
+
+
+def test_cycle_cannot_be_combined_with_other_modes(plex_setup, cycle_store):
+    with TestClient(app) as client:
+        for extra in ({"limit": 10}, {"spacing": "artist"}, {"replace_playlist_key": "1"}):
+            response = client.post("/api/plex/playlists", json={
+                "machine_identifier": "abc123", "library_key": "7", "cycle_size": 100, **extra,
+            })
+            assert response.status_code == 422, extra

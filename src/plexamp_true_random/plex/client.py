@@ -25,6 +25,10 @@ class PlexAuthenticationError(PlexError):
     """The server rejected the supplied Plex token."""
 
 
+class PlexNotFoundError(PlexError):
+    """Plex answered 404: the requested item does not exist."""
+
+
 class PlexProtocolError(PlexError):
     """The server returned an unexpected or invalid response."""
 
@@ -170,6 +174,8 @@ class PlexClient:
         if response.is_redirect:
             raise PlexProtocolError("Plex redirected the API request; redirects are disabled to protect the token")
         if response.is_error:
+            if response.status_code == 404:
+                raise PlexNotFoundError("Plex API returned HTTP 404")
             raise PlexError(f"Plex API returned HTTP {response.status_code}")
         return response
 
@@ -235,6 +241,20 @@ class PlexClient:
             for node in root.findall("Directory")
             if node.attrib.get("key")
         ]
+
+    async def existing_rating_keys(self, rating_keys: Sequence[str]) -> set[str]:
+        """Return the subset of ``rating_keys`` that still exist on the server."""
+        found: set[str] = set()
+        for start in range(0, len(rating_keys), 200):
+            batch = list(rating_keys[start : start + 200])
+            for key in batch:
+                _require_rating_key(key, "rating_key")
+            try:
+                root = _xml_root(await self._get(f"/library/metadata/{','.join(batch)}"))
+            except PlexNotFoundError:
+                continue  # none of this batch exists any more
+            found.update(n.attrib["ratingKey"] for n in root if n.attrib.get("ratingKey") in batch)
+        return found
 
     async def list_audio_playlists(self) -> list[PlexPlaylist]:
         """Return the server's audio playlists."""

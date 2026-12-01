@@ -16,6 +16,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .cycle import (
+    MAX_CYCLE_SIZE,
+    CycleStore,
+    advance_cycle,
+    default_data_dir,
+    start_cycle,
+)
 from .phone import (
     COOKIE_NAME,
     PHONE_PUBLIC,
@@ -223,6 +230,11 @@ class _PlaylistJob:
     playlist_key: str | None = None
     track_count: int | None = None
     replaced: bool = False
+    cycle_id: str | None = None
+    cycle_position: int | None = None
+    cycle_total: int | None = None
+    cycle_number: int | None = None
+    skipped: int = 0
     task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
@@ -230,6 +242,7 @@ class _PlaylistJob:
 
 
 _jobs: dict[str, _PlaylistJob] = {}
+_cycles = CycleStore(default_data_dir())
 
 
 class PlaylistRequest(BaseModel):
@@ -241,6 +254,7 @@ class PlaylistRequest(BaseModel):
     spacing: Literal["artist", "album"] | None = None
     spacing_window: int = Field(default=3, ge=1, le=50)
     replace_playlist_key: str | None = Field(default=None, pattern=r"^[0-9]+$", max_length=20)
+    cycle_size: int | None = Field(default=None, ge=1, le=MAX_CYCLE_SIZE)
 
 
 class FilterCountRequest(BaseModel):
@@ -291,9 +305,14 @@ async def _open_verified_client(server: PlexServerResource, token: str) -> PlexC
     raise PlexError(f"No advertised server connection succeeded ({reason})")
 
 
-async def _run_playlist_job(
-    job: _PlaylistJob, server: PlexServerResource, token: str, request: PlaylistRequest
+Work = Callable[[PlexClient, Callable[[Progress], None]], Awaitable[None]]
+
+
+async def _run_job(
+    job: _PlaylistJob, server: PlexServerResource, token: str, work: Work, *, filtered: bool
 ) -> None:
+    """Run one playlist job, recording progress and outcome on ``job`` for the page."""
+
     def on_progress(progress: Progress) -> None:
         job.stage, job.done, job.total = progress.stage, progress.done, progress.total
 
@@ -301,51 +320,138 @@ async def _run_playlist_job(
         job.stage = "connecting"
         client = await _open_verified_client(server, token)
         async with client:
-            filters: list[tuple[str, str]] = []
-            if request.filters and request.filters.get("rules"):
-                schema = await _schema_for(client, server.machine_identifier, request.library_key)
-                filters = compile_filters(request.filters, schema)
-            options = PlaylistOptions(
-                filters=filters,
-                limit=request.limit,
-                spacing=Spacing(request.spacing, request.spacing_window) if request.spacing else None,
-                replace_playlist_key=request.replace_playlist_key,
-            )
-            result = await create_shuffled_playlist(
-                client,
-                machine_identifier=server.machine_identifier,
-                library_key=request.library_key,
-                title=job.title,
-                options=options,
-                on_progress=on_progress,
-            )
-        job.playlist_key, job.track_count = result.playlist_key, result.track_count
-        job.title, job.replaced = result.title, bool(request.replace_playlist_key)
+            await work(client, on_progress)
         job.status, job.stage = "done", "done"
+    except asyncio.CancelledError:
+        job.status, job.stage = "cancelled", "cancelled"
+        job.error = "Stopped. Anything already written stays in Plex; nothing was deleted."
+        raise
     except PlaylistVerificationError as exc:
         job.playlist_key = exc.playlist_key
         job.status, job.error = "failed", f"{exc} The playlist was left in Plex for you to check."
     except EmptyLibraryError:
-        filtered = bool(request.filters and request.filters.get("rules"))
         job.status = "failed"
         job.error = "No tracks match these filters." if filtered else "This library has no tracks."
+    except KeyError:
+        job.status, job.error = "failed", "That cycle no longer exists on this PC."
     except (PlexError, ValueError) as exc:
         job.status, job.error = "failed", str(exc)
     except Exception as exc:  # noqa: BLE001 - report any failure to the page instead of hanging
         job.status, job.error = "failed", f"Unexpected error ({type(exc).__name__})"
 
 
-@app.post("/api/plex/playlists", status_code=202)
-async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
+async def _compiled_filters(
+    client: PlexClient, machine_identifier: str, library_key: str, tree: dict[str, Any] | None
+) -> list[tuple[str, str]]:
+    if not tree or not tree.get("rules"):
+        return []
+    return compile_filters(tree, await _schema_for(client, machine_identifier, library_key))
+
+
+def _record_cycle(job: _PlaylistJob, result: Any) -> None:
+    job.playlist_key, job.track_count = result.playlist.playlist_key, result.playlist.track_count
+    job.title, job.skipped = result.playlist.title, result.skipped
+    job.cycle_id, job.cycle_number = result.cycle.id, result.cycle.number
+    job.cycle_position, job.cycle_total = result.cycle.position, len(result.cycle.order)
+
+
+def _start_job(job: _PlaylistJob, server: PlexServerResource, token: str, work: Work, *, filtered: bool) -> None:
+    _jobs[job.job_id] = job
+    job.task = asyncio.create_task(_run_job(job, server, token, work, filtered=filtered))
+
+
+def _ensure_idle() -> None:
     if any(job.status == "running" for job in _jobs.values()):
         raise HTTPException(status_code=409, detail="A playlist is already being created")
-    server, token = _server_and_token(request.machine_identifier)
 
+
+@app.post("/api/plex/playlists", status_code=202)
+async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
+    _ensure_idle()
+    if request.cycle_size and (request.limit or request.spacing or request.replace_playlist_key):
+        raise HTTPException(
+            status_code=422,
+            detail="A rolling cycle can't be combined with a sample size, spacing or replacing",
+        )
+    server, token = _server_and_token(request.machine_identifier)
+    mid = server.machine_identifier
     title = request.title.strip() or f"True Random {date.today().isoformat()}"
     job = _PlaylistJob(job_id=secrets.token_urlsafe(8), title=title)
-    _jobs[job.job_id] = job
-    job.task = asyncio.create_task(_run_playlist_job(job, server, token, request))
+    filtered = bool(request.filters and request.filters.get("rules"))
+
+    async def make_playlist(client: PlexClient, progress: Callable[[Progress], None]) -> None:
+        filters = await _compiled_filters(client, mid, request.library_key, request.filters)
+        if request.cycle_size:
+            result = await start_cycle(
+                client, _cycles, machine_identifier=mid, library_key=request.library_key,
+                title=title, chunk_size=request.cycle_size, filters=filters,
+                filters_tree=request.filters if filtered else None, on_progress=progress,
+            )
+            _record_cycle(job, result)
+            return
+        options = PlaylistOptions(
+            filters=filters,
+            limit=request.limit,
+            spacing=Spacing(request.spacing, request.spacing_window) if request.spacing else None,
+            replace_playlist_key=request.replace_playlist_key,
+        )
+        made = await create_shuffled_playlist(
+            client, machine_identifier=mid, library_key=request.library_key,
+            title=title, options=options, on_progress=progress,
+        )
+        job.playlist_key, job.track_count = made.playlist_key, made.track_count
+        job.title, job.replaced = made.title, bool(request.replace_playlist_key)
+
+    _start_job(job, server, token, make_playlist, filtered=filtered)
     return job.public()
+
+
+@app.post("/api/plex/playlists/jobs/{job_id}/cancel")
+async def cancel_playlist_job(job_id: str) -> dict[str, Any]:
+    """Stop a running job. Tracks already written stay in Plex; nothing is deleted."""
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown playlist job")
+    if job.status == "running" and job.task is not None:
+        job.task.cancel()
+        await asyncio.wait([job.task], timeout=5)
+    return job.public()
+
+
+@app.get("/api/cycles")
+def list_cycles() -> list[dict[str, Any]]:
+    return [cycle.public() for cycle in _cycles.list()]
+
+
+@app.post("/api/cycles/{cycle_id}/next", status_code=202)
+async def next_cycle_batch(cycle_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$")]) -> dict[str, Any]:
+    """Replace the cycle's playlist with its next batch of tracks."""
+    _ensure_idle()
+    try:
+        cycle = _cycles.load(cycle_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="That cycle no longer exists on this PC") from exc
+    server, token = _server_and_token(cycle.machine_identifier)
+    job = _PlaylistJob(job_id=secrets.token_urlsafe(8), title=cycle.title, replaced=True)
+
+    async def next_batch(client: PlexClient, progress: Callable[[Progress], None]) -> None:
+        async def filters() -> list[tuple[str, str]]:
+            return await _compiled_filters(client, cycle.machine_identifier, cycle.library_key, cycle.filters)
+
+        _record_cycle(job, await advance_cycle(client, _cycles, cycle_id, filters=filters, on_progress=progress))
+
+    _start_job(job, server, token, next_batch, filtered=bool(cycle.filters))
+    return job.public()
+
+
+@app.delete("/api/cycles/{cycle_id}")
+def remove_cycle(cycle_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$")]) -> dict[str, bool]:
+    """Forget a cycle on this PC. Its playlist stays in Plex."""
+    try:
+        _cycles.delete(cycle_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="That cycle no longer exists on this PC") from exc
+    return {"removed": True}
 
 
 @app.get("/api/plex/libraries/{machine_identifier}/{section_key}/filters")
@@ -595,7 +701,8 @@ document.documentElement.dataset.themeChoice=(t==='light'||t==='dark')?t:'auto'}
 <section class="panel" aria-labelledby="h-servers">
   <div class="panel-head"><div><div class="panel-kicker">02 / Your collection</div><h2 id="h-servers">Choose a library</h2></div><button id="refresh" class="ghost" hidden>Refresh ↻</button></div>
   <p class="panel-desc">Select a Plex server, find your music library, and create its randomized playlist.</p>
-  <div id="activejob" class="activejob" hidden aria-live="polite"><strong id="activejob-title"></strong><progress id="activejob-bar"></progress><p id="activejob-msg" class="job"></p></div>
+  <div id="activejob" class="activejob" hidden aria-live="polite"><strong id="activejob-title"></strong><progress id="activejob-bar"></progress><p id="activejob-msg" class="job"></p><button id="activejob-stop" class="ghost small" type="button" hidden>Stop</button></div>
+  <div id="cycles" class="cycles" hidden></div>
   <div id="servers" class="empty">Your available Plex servers will appear here after connecting.</div>
 </section>
 </div>
@@ -663,7 +770,7 @@ function renderServers(servers){
 }
 
 const STAGES={starting:'Starting',connecting:'Connecting to your server',loading:'Loading tracks',
-  shuffling:'Shuffling',clearing:'Clearing the old playlist',creating:'Adding tracks to Plex',verifying:'Checking the order in Plex'};
+  shuffling:'Shuffling',checking:'Checking the tracks still exist',clearing:'Clearing the old playlist',creating:'Adding tracks to Plex',verifying:'Checking the order in Plex'};
 function fmt(n){return Number(n).toLocaleString()}
 function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
 function lockControls(on){
@@ -681,15 +788,63 @@ async function watchJob(id,bar,msg){
     const j=await api('/api/plex/playlists/jobs/'+encodeURIComponent(id));
     if(j.status==='done'){
       bar.hidden=true;msg.className='job ok';
-      msg.textContent=(j.replaced?'Replaced the tracks in “':'Created “')+j.title+'” with '+fmt(j.track_count)+
-        ' tracks in verified random order. Find it under Playlists in Plexamp.';
+      if(j.cycle_id){
+        msg.textContent='Filled “'+j.title+'” with '+fmt(j.track_count)+' tracks in verified order. Cycle '+j.cycle_number+': '+
+          fmt(j.cycle_position)+' of '+fmt(j.cycle_total)+' tracks used.'+(j.skipped?' Skipped '+fmt(j.skipped)+' deleted tracks.':'');
+        loadCycles();
+      }else{
+        msg.textContent=(j.replaced?'Replaced the tracks in “':'Created “')+j.title+'” with '+fmt(j.track_count)+
+          ' tracks in verified random order. Find it under Playlists in Plexamp.';
+      }
       return true;
     }
+    if(j.status==='cancelled'){bar.hidden=true;msg.className='job';msg.textContent=j.error||'Stopped.';return false}
     if(j.status==='failed'){bar.hidden=true;msg.className='job error';msg.textContent=j.error||'Playlist creation failed.';return}
     msg.textContent=describeJob(j);
     if((j.stage==='creating'||j.stage==='verifying')&&j.total){bar.max=j.total;bar.value=j.done}else{bar.removeAttribute('value')}
     await sleep(1000);
   }
+}
+function stopper(button,getId){
+  button.hidden=false;button.disabled=false;
+  button.onclick=async()=>{
+    const id=getId();if(!id)return;button.disabled=true;
+    try{await api('/api/plex/playlists/jobs/'+encodeURIComponent(id)+'/cancel',{method:'POST'})}catch(e){button.disabled=false}
+  };
+}
+async function runJob(start,bar,msg,stop){
+  let id=null;
+  lockControls(true);msg.className='job';msg.textContent='Starting…';bar.hidden=false;bar.removeAttribute('value');
+  stopper(stop,()=>id);
+  try{const job=await start();id=job.job_id;return await watchJob(id,bar,msg)}
+  catch(e){bar.hidden=true;msg.className='job error';msg.textContent=e.message;return false}
+  finally{lockControls(false);stop.hidden=true}
+}
+async function loadCycles(){
+  const box=$('#cycles');let list=[];
+  try{list=await api('/api/cycles')}catch{return}
+  box.replaceChildren();box.hidden=!list.length;
+  if(!list.length)return;
+  box.append(el('p','section-title','Rolling cycles'));
+  list.forEach(c=>{
+    const row=el('div','cycle'),head=el('div','cycle-head'),info=el('div');
+    info.append(el('strong',null,c.title),
+      el('p','cycle-meta','Cycle '+c.number+' · '+fmt(c.position)+' of '+fmt(c.total)+' tracks used'+(c.filtered?' · filtered':'')));
+    const acts=el('div','cycle-acts');
+    const next=el('button','secondary small','Next '+fmt(c.chunk_size));next.type='button';next.dataset.lock='';
+    const remove=el('button','ghost small cycle-remove','Remove');remove.type='button';remove.dataset.lock='';
+    const stop=el('button','ghost small','Stop');stop.type='button';stop.hidden=true;
+    acts.append(next,stop,remove);head.append(info,acts);
+    const meter=el('progress','cycle-meter');meter.max=Math.max(1,c.total);meter.value=c.position;
+    const bar=el('progress');bar.hidden=true;
+    const msg=el('p','job');msg.setAttribute('aria-live','polite');
+    next.onclick=()=>runJob(()=>api('/api/cycles/'+encodeURIComponent(c.id)+'/next',{method:'POST'}),bar,msg,stop);
+    remove.onclick=async()=>{
+      if(!confirm('Forget the cycle “'+c.title+'” on this PC? Its playlist stays in Plex.'))return;
+      try{await api('/api/cycles/'+encodeURIComponent(c.id),{method:'DELETE'});loadCycles()}catch(e){msg.className='job error';msg.textContent=e.message}
+    };
+    row.append(head,meter,bar,msg);box.append(row);
+  });
 }
 const schemaCache={},choiceCache={};
 const FIELD_GROUPS={track:'Track',album:'Album',artist:'Artist'};
@@ -821,7 +976,13 @@ function libraryItem(server,lib){
   const sizeIn=numInput('');sizeIn.value='1000';sizeIn.min='1';sizeIn.step='1';sizeIn.setAttribute('aria-label','Number of tracks');
   sizeIn.onfocus=()=>{sampleR.input.checked=true};
   sampleR.label.append(sizeIn,document.createTextNode('tracks'));
-  const sizeBox=el('div','opts');sizeBox.append(allR.label,sampleR.label);
+  const cycleR=radio(sizeName,'cycle',false,'A rolling cycle of');
+  const cycleIn=numInput('');cycleIn.value='1000';cycleIn.min='1';cycleIn.max='50000';cycleIn.step='1';cycleIn.setAttribute('aria-label','Tracks per batch');
+  cycleIn.onfocus=()=>{cycleR.input.checked=true;cycleR.input.dispatchEvent(new Event('change'))};
+  cycleR.label.append(cycleIn,document.createTextNode('tracks at a time'));
+  const cycleNote=el('p','note','Every matching track is used once before any repeats. Each refresh fills the same playlist with the next batch. Spacing and replacing aren’t available for cycles.');
+  cycleNote.hidden=true;
+  const sizeBox=el('div','opts');sizeBox.append(allR.label,sampleR.label,cycleR.label,cycleNote);
 
   // Spacing
   const spacingSel=el('select');spacingSel.setAttribute('aria-label','Spacing');
@@ -850,12 +1011,19 @@ function libraryItem(server,lib){
         :[opt('','No playlists made by this app yet')]));
     }catch(e){replaceSel.replaceChildren(opt('',e.message))}
   };
+  const syncCycle=()=>{
+    const on=cycleR.input.checked;cycleNote.hidden=!on;
+    spacingSel.disabled=on;if(on){spacingSel.value='';spacingSel.onchange()}
+    replaceR.input.disabled=on;if(on&&replaceR.input.checked){newR.input.checked=true;newR.input.onchange()}
+  };
+  [allR,sampleR,cycleR].forEach(r=>r.input.addEventListener('change',syncCycle));
   const targetBox=el('div','opts');targetBox.append(newR.label,nameLabel,replaceR.label,replaceSel,replaceNote);
 
   form.append(el('p','section-title','Filters'),filtersBox,el('p','section-title','How many'),sizeBox,
     el('p','section-title','Order'),spacingBox,el('p','section-title','Playlist'),targetBox);
 
-  acts.append(go,cancel);
+  const stop=el('button','ghost','Stop');stop.type='button';stop.hidden=true;
+  acts.append(go,stop,cancel);
   const bar=el('progress');bar.hidden=true;
   const msg=el('p','job');msg.setAttribute('aria-live','polite');
   panel.append(form,acts,bar,msg);
@@ -880,18 +1048,17 @@ function libraryItem(server,lib){
       if(sampleR.input.checked&&!(limit>=1))throw new Error('Enter how many tracks to pick');
       const gap=parseInt(windowIn.value,10);
       if(spacingSel.value&&!(gap>=1&&gap<=50))throw new Error('The gap must be between 1 and 50 tracks');
+      const cycling=cycleR.input.checked,size=parseInt(cycleIn.value,10);
+      if(cycling&&!(size>=1&&size<=50000))throw new Error('A cycle batch must be between 1 and 50,000 tracks');
       body={machine_identifier:server.machine_identifier,library_key:lib.key,title:input.value,filters:treeOrNull(),
         limit,spacing:spacingSel.value||null,spacing_window:spacingSel.value?gap:3,
-        replace_playlist_key:replacing?replaceSel.value:null};
+        replace_playlist_key:replacing?replaceSel.value:null,cycle_size:cycling?size:null};
       if(replacing&&!confirm('Replace every track in '+replaceSel.selectedOptions[0].textContent+'? This can’t be undone.'))return;
     }catch(e){msg.className='job error';msg.textContent=e.message;return}
-    lockControls(true);form.inert=true;go.disabled=true;cancel.hidden=true;
-    msg.className='job';msg.textContent='Starting…';bar.hidden=false;bar.removeAttribute('value');
-    try{
-      const job=await api('/api/plex/playlists',{method:'POST',body:JSON.stringify(body)});
-      if(await watchJob(job.job_id,bar,msg)){go.hidden=true;cancel.textContent='Close'}
-    }catch(e){bar.hidden=true;msg.className='job error';msg.textContent=e.message}
-    finally{lockControls(false);form.inert=false;go.disabled=false;cancel.hidden=false}
+    form.inert=true;go.disabled=true;cancel.hidden=true;
+    const ok=await runJob(()=>api('/api/plex/playlists',{method:'POST',body:JSON.stringify(body)}),bar,msg,stop);
+    if(ok){go.hidden=true;cancel.textContent='Close'}
+    form.inert=false;go.disabled=false;cancel.hidden=false;
   };
   li.append(row,panel);
   return li;
@@ -904,16 +1071,16 @@ async function reattachJob(){
   const box=$('#activejob'),bar=$('#activejob-bar'),msg=$('#activejob-msg');
   $('#activejob-title').textContent='Creating “'+active.title+'”';
   box.hidden=false;bar.hidden=false;msg.className='job';msg.textContent=describeJob(active);
-  lockControls(true);
+  lockControls(true);stopper($('#activejob-stop'),()=>active.job_id);
   try{await watchJob(active.job_id,bar,msg)}
   catch(e){bar.hidden=true;msg.className='job error';msg.textContent=e.message}
-  finally{lockControls(false)}
+  finally{lockControls(false);$('#activejob-stop').hidden=true}
 }
 
 async function loadServers(){
   try{
     const d=await api('/api/plex/servers');
-    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[]);reattachJob()}
+    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[]);loadCycles();reattachJob()}
     else{setConnected(false);say('Sign in with your Plex account to continue.')}
   }catch(e){say('Couldn’t load your saved Plex sign-in: '+e.message,'error')}
 }

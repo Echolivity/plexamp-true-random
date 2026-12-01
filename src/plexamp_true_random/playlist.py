@@ -50,6 +50,8 @@ class PlaylistClient(Protocol):
 
     async def set_playlist_summary(self, playlist_key: str, summary: str) -> None: ...
 
+    async def existing_rating_keys(self, rating_keys: Sequence[str]) -> set[str]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class Spacing:
@@ -143,50 +145,36 @@ def describe_mismatch(expected: Sequence[str], actual: Sequence[str]) -> str | N
     return None
 
 
-async def create_shuffled_playlist(
+async def load_tracks(
     client: PlaylistClient,
-    *,
-    machine_identifier: str,
     library_key: str,
-    title: str,
-    options: PlaylistOptions | None = None,
-    batch_size: int = DEFAULT_BATCH_SIZE,
-    randbelow: RandBelow | None = None,
-    on_progress: ProgressCallback | None = None,
-) -> ShuffledPlaylist:
-    """Shuffle matching tracks into a new or replaced, verified Plex playlist."""
-    options = options or PlaylistOptions()
-    report = on_progress or (lambda _: None)
-    if options.limit is not None and options.limit < 1:
-        raise ValueError("limit must be at least 1")
-
-    target: PlexPlaylist | None = None
-    if options.replace_playlist_key:
-        target = find_replaceable(
-            await client.list_audio_playlists(), options.replace_playlist_key
-        )
-
+    filters: Sequence[tuple[str, str]],
+    report: ProgressCallback,
+) -> list[PlexTrack]:
+    """Read every matching track, reporting progress every 1,000."""
     report(Progress("loading", 0, None))
     tracks: list[PlexTrack] = []
-    async for track in client.iter_tracks(library_key, options.filters):
+    async for track in client.iter_tracks(library_key, filters):
         tracks.append(track)
         if len(tracks) % 1000 == 0:
             report(Progress("loading", len(tracks), None))
     if not tracks:
         raise EmptyLibraryError("No tracks match")
+    return tracks
 
-    report(Progress("shuffling", 0, len(tracks)))
-    shuffled = shuffle_tracks(tracks, randbelow=randbelow)
-    del tracks
-    if options.limit is not None:
-        del shuffled[options.limit :]  # the first N of a uniform shuffle is a uniform sample
-    if options.spacing is not None:
-        by = options.spacing.by
-        shuffled = space_out(shuffled, lambda t: spacing_key(t, by), options.spacing.window)
-    order = [track.rating_key for track in shuffled]
-    del shuffled
+
+async def write_and_verify(
+    client: PlaylistClient,
+    *,
+    machine_identifier: str,
+    order: Sequence[str],
+    title: str,
+    target: PlexPlaylist | None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    report: ProgressCallback,
+) -> ShuffledPlaylist:
+    """Write ``order`` into a new playlist (or replace ``target``'s tracks), then check it."""
     total = len(order)
-
     chunks = batches(order, batch_size)
     report(Progress("creating", 0, total))
     if target is None:
@@ -220,3 +208,48 @@ async def create_shuffled_playlist(
         )
     report(Progress("verifying", total, total))
     return ShuffledPlaylist(playlist.rating_key, playlist.title, total)
+
+
+async def create_shuffled_playlist(
+    client: PlaylistClient,
+    *,
+    machine_identifier: str,
+    library_key: str,
+    title: str,
+    options: PlaylistOptions | None = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    randbelow: RandBelow | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> ShuffledPlaylist:
+    """Shuffle matching tracks into a new or replaced, verified Plex playlist."""
+    options = options or PlaylistOptions()
+    report = on_progress or (lambda _: None)
+    if options.limit is not None and options.limit < 1:
+        raise ValueError("limit must be at least 1")
+
+    target: PlexPlaylist | None = None
+    if options.replace_playlist_key:
+        target = find_replaceable(
+            await client.list_audio_playlists(), options.replace_playlist_key
+        )
+
+    tracks = await load_tracks(client, library_key, options.filters, report)
+    report(Progress("shuffling", 0, len(tracks)))
+    shuffled = shuffle_tracks(tracks, randbelow=randbelow)
+    del tracks
+    if options.limit is not None:
+        del shuffled[options.limit :]  # the first N of a uniform shuffle is a uniform sample
+    if options.spacing is not None:
+        by = options.spacing.by
+        shuffled = space_out(shuffled, lambda t: spacing_key(t, by), options.spacing.window)
+    order = [track.rating_key for track in shuffled]
+    del shuffled
+    return await write_and_verify(
+        client,
+        machine_identifier=machine_identifier,
+        order=order,
+        title=title,
+        target=target,
+        batch_size=batch_size,
+        report=report,
+    )
