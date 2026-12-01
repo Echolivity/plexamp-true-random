@@ -194,3 +194,10 @@ def test_playlist_job_with_filters_limit_spacing_and_replace(plex_setup):
     assert made == [{"key": job["playlist_key"], "title": "Odd rock", "leaf_count": 100}]
     assert refused["status"] == "failed" and "made by this app" in refused["error"]
     assert plex_setup.playlists["777"] == ["1", "2"]
+
+
+def test_path_parameters_are_validated():
+    # Regression: importing pathlib.Path over fastapi.Path silently disabled these checks.
+    with TestClient(app) as client:
+        assert client.get("/api/plex/libraries/abc123/x7/filters").status_code == 422
+        assert client.get("/api/plex/libraries/abc123/7..%2F/choices?field=a").status_code in {404, 422}
