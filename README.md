@@ -1,5 +1,7 @@
 # Plexamp True Random
 
+**Website:** https://echolivity.github.io/plexamp-true-random/
+
 A Windows-first companion application for creating genuinely randomized, ordered music playlists in Plex, ready to play in Plexamp.
 
 ## Current status
