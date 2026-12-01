@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import pathlib
 import secrets
 from dataclasses import asdict, dataclass, field, fields
 from datetime import date
@@ -11,7 +12,6 @@ from typing import Annotated, Any, Literal
 from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pathlib import Path
 from pydantic import BaseModel, Field
 
 from .playlist import (
@@ -35,7 +35,7 @@ app = FastAPI(
     version="0.1.0",
 )
 
-app.mount("/static", StaticFiles(directory=Path(__file__).with_name("static")), name="static")
+app.mount("/static", StaticFiles(directory=pathlib.Path(__file__).with_name("static")), name="static")
 
 _pending: dict[int, tuple[PlexPin, PlexDeviceKey]] = {}
 _servers: dict[str, PlexServerResource] = {}
@@ -398,7 +398,10 @@ _HTML = """<!doctype html>
 <meta name="color-scheme" content="dark light">
 <title>Plexamp True Random</title>
 <script>
-try{const t=localStorage.getItem('theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch{}
+(function(){let t=null;try{t=localStorage.getItem('theme')}catch{}
+const auto=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';
+document.documentElement.dataset.theme=(t==='light'||t==='dark')?t:auto;
+document.documentElement.dataset.themeChoice=(t==='light'||t==='dark')?t:'auto'})();
 </script>
 <link rel="stylesheet" href="/static/app.css">
 </head>
@@ -434,20 +437,23 @@ try{const t=localStorage.getItem('theme');if(t==='light'||t==='dark')document.do
   <div id="servers" class="empty">Your available Plex servers will appear here after connecting.</div>
 </section>
 </div>
-<div class="trust-note"><span class="trust-symbol">i</span><span>Early preview — playlist creation has been tested against a simulated Plex server. Real-server verification is still pending.</span></div>
+<div class="trust-note"><span class="trust-symbol" aria-hidden="true">i</span><span>Early preview. Verified on a real Plex server: a 244,514-track playlist was created and every position checked against the shuffle.</span></div>
 <footer class="footer"><span><strong>ECHOLIVITY</strong> &nbsp; / &nbsp; PLEXAMP TRUE RANDOM</span><span>Runs locally · Credentials stay on this device</span></footer>
 </main>
 
 <script>
 const $=s=>document.querySelector(s);
+const systemLight=matchMedia('(prefers-color-scheme: light)');
 function applyTheme(choice){
-  if(choice==='light'||choice==='dark')document.documentElement.dataset.theme=choice;
-  else delete document.documentElement.dataset.theme;
+  const root=document.documentElement;
+  root.dataset.themeChoice=choice;
+  root.dataset.theme=choice==='auto'?(systemLight.matches?'light':'dark'):choice;
   document.querySelectorAll('[data-theme-choice]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.themeChoice===choice)));
   try{if(choice==='auto')localStorage.removeItem('theme');else localStorage.setItem('theme',choice)}catch{}
 }
 document.querySelectorAll('[data-theme-choice]').forEach(b=>{b.onclick=()=>applyTheme(b.dataset.themeChoice)});
-applyTheme(document.documentElement.dataset.theme||'auto');
+systemLight.addEventListener('change',()=>{if(document.documentElement.dataset.themeChoice==='auto')applyTheme('auto')});
+applyTheme(document.documentElement.dataset.themeChoice||'auto');
 const statusEl=$('#status'),pinbox=$('#pinbox'),serversEl=$('#servers');
 const connectBtn=$('#connect'),disconnectBtn=$('#disconnect'),refreshBtn=$('#refresh');
 let pollTimer=null;

@@ -37,3 +37,16 @@ progress{width:100%;height:6px;appearance:none;border:0;border-radius:99px;overf
 @media(max-width:760px){.shell{padding:20px 18px 40px}.hero{grid-template-columns:1fr;gap:28px;padding:52px 0 42px}.visual{min-height:250px}.workspace{grid-template-columns:1fr}.top-meta{font-size:9px}}
 @media(max-width:600px){.rule{grid-template-columns:1fr 1fr}.rule .value{grid-column:1 / 2}}
 @media(max-width:430px){.shell{padding-inline:14px}.topbar{padding-bottom:18px}.hero{padding-top:42px}h1{font-size:48px}.panel{padding:19px}.top-meta{letter-spacing:.06em}.visual{min-height:220px}}
+
+/* Radio buttons: keep them at their natural size inside option rows */
+.create input[type=radio]{width:auto;min-height:0;height:auto;padding:0;border:0;background:none;flex:none}
+/* Preview note under the panels */
+.trust-note{display:flex;align-items:center;gap:10px;margin:22px 0 0;color:var(--muted);font-size:12px}
+.trust-symbol{flex:none;width:18px;height:18px;border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;font:500 10px 'DM Mono',monospace;color:var(--amber)}
+/* Light theme: surfaces and buttons that use fixed dark colours */
+:root[data-theme=light] .lib{background:#faf9f6;border-color:var(--line)}
+:root[data-theme=light] button.secondary{background:#f3f1ec;color:var(--ink);border-color:var(--line)}
+:root[data-theme=light] button.secondary:hover,:root[data-theme=light] button.ghost:hover{background:#e9e6df;border-color:#c9c5bb}
+:root[data-theme=light] .create input[type=radio]{background:none}
+:root[data-theme=light] progress,:root[data-theme=light] progress::-webkit-progress-bar{background:#e2dfd7}
+:root[data-theme=light] .hero-copy{color:var(--muted)}
