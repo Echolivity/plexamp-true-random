@@ -21,12 +21,19 @@ Safeguards:
 
 Traffic between phone and PC is plain HTTP on the home network. A paired
 session can only create playlists; it never sees Plex tokens.
+
+Optionally, a third listener can open on the PC's Tailscale address
+(100.64.0.0/10), so a phone signed in to the same tailnet can reach the app
+from anywhere. Tailscale encrypts that traffic end to end; nothing is opened
+on the router. The same pairing rules apply. Browsers keep cookies per
+address, so a phone pairs once per address.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import json
 import secrets
 import socket
@@ -51,6 +58,10 @@ PHONE_ALLOWED_EXACT = {"/", "/api/session", "/api/plex/servers", "/api/plex/play
 PHONE_ALLOWED_PREFIXES = ("/static/", "/api/plex/libraries/", "/api/plex/playlists/jobs/")
 PHONE_ALLOWED_SERVER_PLAYLISTS = "/playlists"  # /api/plex/servers/{id}/playlists
 PHONE_PUBLIC = {"/pair", "/api/phone/pair"}
+
+
+TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+TAILSCALE_DNS = "100.100.100.100"
 
 
 class PairingError(ValueError):
@@ -94,6 +105,22 @@ def detect_lan_ip() -> str:
     return address
 
 
+def detect_tailscale_ip() -> str:
+    """The PC's Tailscale IPv4 address. No packets are sent."""
+    candidates: list[str] = []
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect((TAILSCALE_DNS, 53))  # routed through Tailscale when it is running
+        candidates.append(probe.getsockname()[0])
+    with contextlib.suppress(OSError):
+        candidates += [info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+    for candidate in candidates:
+        if ipaddress.ip_address(candidate) in TAILSCALE_NETWORK:
+            return candidate
+    raise PhoneAccessError(
+        "Tailscale isn't running on this PC. Install it from tailscale.com, sign in, then try again."
+    )
+
+
 def is_phone_listener(scope: dict[str, Any]) -> bool:
     server = scope.get("server")
     return bool(server) and server[1] == PHONE_PORT
@@ -115,18 +142,27 @@ class _ListenerServer(uvicorn.Server):
         yield
 
 
+@dataclass
+class _Listener:
+    ip: str
+    server: _ListenerServer
+    task: asyncio.Task[None]
+
+
 class PhoneAccess:
     def __init__(self, store_factory: Callable[[], Any]) -> None:
         self._store_factory = store_factory
         self.enabled = False
+        self.tailscale = False
         self.lan_ip: str | None = None
+        self.tailscale_ip: str | None = None
         self.error: str | None = None
+        self.tailscale_error: str | None = None
         self.devices: list[PairedDevice] = []
         self._code: str | None = None
         self._code_expires = 0.0
         self._attempts = 0
-        self._server: _ListenerServer | None = None
-        self._task: asyncio.Task[None] | None = None
+        self._listeners: dict[str, _Listener] = {}
         self._loaded = False
 
     # --- persistence -------------------------------------------------------
@@ -138,63 +174,109 @@ class PhoneAccess:
         if raw:
             data = json.loads(raw)
             self.enabled = bool(data.get("enabled"))
+            self.tailscale = bool(data.get("tailscale"))
             self.devices = [PairedDevice(**d) for d in data.get("devices", [])]
         self._loaded = True
 
     def _save(self) -> None:
-        payload = {"enabled": self.enabled, "devices": [asdict(d) for d in self.devices]}
+        payload = {
+            "enabled": self.enabled,
+            "tailscale": self.tailscale,
+            "devices": [asdict(d) for d in self.devices],
+        }
         self._store_factory().set_secret(STORE_ACCOUNT, json.dumps(payload, separators=(",", ":")))
 
     # --- listener ----------------------------------------------------------
 
+    def _listening(self, name: str) -> bool:
+        listener = self._listeners.get(name)
+        return listener is not None and listener.server.started and not listener.server.should_exit
+
     @property
     def running(self) -> bool:
-        return self._server is not None and self._server.started and not self._server.should_exit
+        return self._listening("lan")
+
+    @property
+    def tailscale_running(self) -> bool:
+        return self._listening("tailscale")
 
     @property
     def url(self) -> str | None:
         return f"http://{self.lan_ip}:{PHONE_PORT}/" if self.lan_ip else None
 
-    def host_allowed(self, host_header: str) -> bool:
-        return self.lan_ip is not None and host_header == f"{self.lan_ip}:{PHONE_PORT}"
+    @property
+    def tailscale_url(self) -> str | None:
+        return f"http://{self.tailscale_ip}:{PHONE_PORT}/" if self.tailscale_ip else None
 
-    async def start(self, app: Any, *, host: str | None = None) -> None:
-        if self.running:
+    def host_allowed(self, host_header: str) -> bool:
+        return any(
+            ip is not None and host_header == f"{ip}:{PHONE_PORT}"
+            for ip in (self.lan_ip, self.tailscale_ip)
+        )
+
+    async def _open(self, name: str, app: Any, ip: str) -> None:
+        if self._listening(name):
             return
-        self.error = None
         try:
-            self.lan_ip = host or detect_lan_ip()
-            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: refuse to share the port
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            listener.bind((self.lan_ip, PHONE_PORT))
-            listener.listen(64)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind((ip, PHONE_PORT))
+            sock.listen(64)
         except OSError as exc:
-            self.error = f"Couldn't open port {PHONE_PORT} on {self.lan_ip}: {exc.strerror or exc}"
-            raise PhoneAccessError(self.error) from exc
-        config = uvicorn.Config(app, lifespan="off", log_level="warning")
-        self._server = _ListenerServer(config)
-        self._task = asyncio.create_task(self._server.serve(sockets=[listener]))
+            raise PhoneAccessError(f"Couldn't open port {PHONE_PORT} on {ip}: {exc.strerror or exc}") from exc
+        server = _ListenerServer(uvicorn.Config(app, lifespan="off", log_level="warning"))
+        task = asyncio.create_task(server.serve(sockets=[sock]))
         for _ in range(50):
-            if self._server.started or self._task.done():
+            if server.started or task.done():
                 break
             await asyncio.sleep(0.05)
-        if not self._server.started:
-            self.error = "The phone listener did not start"
-            await self.stop()
-            raise PhoneAccessError(self.error)
+        self._listeners[name] = _Listener(ip, server, task)
+        if not server.started:
+            await self._close(name)
+            raise PhoneAccessError(f"The phone listener on {ip} did not start")
+
+    async def _close(self, name: str) -> None:
+        listener = self._listeners.pop(name, None)
+        if listener is None:
+            return
+        listener.server.should_exit = True
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(listener.task, timeout=5)
+
+    async def _start_tailscale(self, app: Any, host: str | None) -> None:
+        self.tailscale_error = None
+        try:
+            ip = host or detect_tailscale_ip()
+            self.tailscale_ip = ip
+            await self._open("tailscale", app, ip)
+        except PhoneAccessError as exc:
+            self.tailscale_ip = None
+            self.tailscale_error = str(exc)
+            raise
+
+    async def start(self, app: Any, *, host: str | None = None, tailscale_host: str | None = None) -> None:
+        """Open the home-network listener, and the Tailscale one if it is switched on."""
+        if not self.running:
+            self.error = None
+            try:
+                self.lan_ip = host or detect_lan_ip()
+                await self._open("lan", app, self.lan_ip)
+            except PhoneAccessError as exc:
+                self.error = str(exc)
+                raise
+        if self.tailscale and not self.tailscale_running:
+            with contextlib.suppress(PhoneAccessError):  # reported on the PC page
+                await self._start_tailscale(app, tailscale_host)
 
     async def stop(self) -> None:
-        if self._server is not None:
-            self._server.should_exit = True
-        if self._task is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(self._task, timeout=5)
-        self._server = self._task = None
+        for name in list(self._listeners):
+            await self._close(name)
+        self.lan_ip = self.tailscale_ip = None
 
-    async def enable(self, app: Any, *, host: str | None = None) -> None:
+    async def enable(self, app: Any, *, host: str | None = None, tailscale_host: str | None = None) -> None:
         self.load()
-        await self.start(app, host=host)
+        await self.start(app, host=host, tailscale_host=tailscale_host)
         self.enabled = True
         self._save()
         self.new_code()
@@ -204,6 +286,19 @@ class PhoneAccess:
         await self.stop()
         self.enabled = False
         self._code = None
+        self._save()
+
+    async def set_tailscale(self, app: Any, on: bool, *, host: str | None = None) -> None:
+        """Switch the Tailscale listener on or off. Needs phone access to be on."""
+        self.load()
+        if on:
+            if not self.running:
+                raise PhoneAccessError("Turn on phone access first")
+            await self._start_tailscale(app, host)
+            self.tailscale = True
+        else:
+            await self._close("tailscale")
+            self.tailscale, self.tailscale_ip, self.tailscale_error = False, None, None
         self._save()
 
     # --- pairing -----------------------------------------------------------
@@ -270,5 +365,11 @@ class PhoneAccess:
             "code": code,
             "code_expires_in": expires_in,
             "error": self.error,
+            "tailscale": {
+                "enabled": self.tailscale,
+                "running": self.tailscale_running,
+                "url": self.tailscale_url if self.tailscale_running else None,
+                "error": self.tailscale_error,
+            },
             "devices": [{"id": d.id, "name": d.name, "paired_at": d.paired_at} for d in self.devices],
         }

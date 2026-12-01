@@ -31,6 +31,16 @@ To start it from your desktop, right-click the file and choose **Send to → Des
 
 Phone access is off until you turn it on, and the PC must be on and running the app. Each phone pairs once; you can remove paired phones on the PC. A phone can browse libraries and create or replace playlists, but it can't sign in to or out of Plex, manage phone access, or see any Plex token. Codes expire after 10 minutes and are cancelled after 5 wrong attempts. Traffic between phone and PC is plain HTTP on your home network.
 
+### Away from home, with Tailscale
+
+[Tailscale](https://tailscale.com) connects your own devices over an encrypted private network, with nothing opened on your router.
+
+1. Install Tailscale on the PC and on the phone, and sign in to both with the same account.
+2. On the PC, with phone access on, tick **Also allow over Tailscale, from anywhere**. A second address appears, starting with `http://100.`.
+3. On the phone, with Tailscale connected, open that address and pair once more. Browsers keep pairings per address, so this counts as a second paired device.
+
+Untick the box to close the Tailscale address; home access stays on. Tailscale marks its Windows network as Private, so the same firewall permission applies. Don't use router port forwarding instead: that would put the app on the open internet.
+
 ## Windows quick start
 
 Requires Python 3.11 or newer.
