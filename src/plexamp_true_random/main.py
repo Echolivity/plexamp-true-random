@@ -10,6 +10,8 @@ from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pathlib import Path
 from pydantic import BaseModel, Field
 
 from .playlist import (
@@ -32,6 +34,8 @@ app = FastAPI(
     description="Create unbiased, ordered randomized playlists for Plexamp.",
     version="0.1.0",
 )
+
+app.mount("/static", StaticFiles(directory=Path(__file__).with_name("static")), name="static")
 
 _pending: dict[int, tuple[PlexPin, PlexDeviceKey]] = {}
 _servers: dict[str, PlexServerResource] = {}
@@ -396,160 +400,44 @@ _HTML = """<!doctype html>
 <script>
 try{const t=localStorage.getItem('theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch{}
 </script>
-<style>
-:root{
-  --bg:#0f1115;--surface:#171a21;--surface-2:#1f232c;--border:#2b303b;
-  --text:#f4f4f5;--muted:#a1a1aa;--accent:#e5a00d;--accent-ink:#1a1405;
-  --ok:#4ade80;--err:#f87171;
-  color-scheme:dark;
-  font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-  background:var(--bg);color:var(--text);
-}
-@media (prefers-color-scheme:light){
-  :root:not([data-theme=dark]){color-scheme:light;--bg:#f5f5f3;--surface:#fff;--surface-2:#f0f0ed;--border:#e0e0db;
-    --text:#18181b;--muted:#5b5b63;--ok:#16a34a;--err:#b91c1c}
-}
-:root[data-theme=light]{color-scheme:light;--bg:#f5f5f3;--surface:#fff;--surface-2:#f0f0ed;--border:#e0e0db;
-  --text:#18181b;--muted:#5b5b63;--ok:#16a34a;--err:#b91c1c}
-.theme{margin-left:auto;align-self:flex-start;display:inline-flex;padding:3px;gap:2px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
-.theme button{min-height:30px;padding:0 10px;font-size:.85rem;font-weight:600;background:transparent;color:var(--muted);border-radius:7px}
-.theme button[aria-pressed=true]{background:var(--surface-2);color:var(--text);box-shadow:inset 0 0 0 1px var(--border)}
-*{box-sizing:border-box}
-body{margin:0}
-main{max-width:720px;margin:0 auto;padding:clamp(28px,8vh,72px) 20px 48px}
-.hero{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
-.hero-text{flex:1 1 260px;min-width:0}
-.mark{flex:none;width:48px;height:48px;border-radius:12px;display:grid;place-items:center;background:var(--accent);color:var(--accent-ink)}
-h1{margin:0;font-size:clamp(1.6rem,4vw,2.1rem);letter-spacing:-.03em;line-height:1.15}
-.lede{margin:.25rem 0 0;color:var(--muted)}
-.notice{margin:24px 0 0;padding:10px 14px;border:1px dashed var(--border);border-radius:10px;color:var(--muted);font-size:.9rem}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:22px;margin-top:18px}
-.card-head{display:flex;align-items:center;gap:12px;margin-bottom:12px}
-.card-head h2{margin:0;font-size:1.1rem;flex:1}
-.step{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:.85rem;font-weight:700;background:var(--surface-2);border:1px solid var(--border);color:var(--muted)}
-.done .step{background:var(--ok);border-color:transparent;color:#052e16}
-.status{display:flex;align-items:center;gap:8px;margin:0 0 16px;color:var(--muted)}
-.status::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--muted)}
-.status[data-tone=busy]::before{background:var(--accent);animation:pulse 1.2s ease-in-out infinite}
-.status[data-tone=ok]{color:var(--text)}
-.status[data-tone=ok]::before{background:var(--ok)}
-.status[data-tone=error]{color:var(--err)}
-.status[data-tone=error]::before{background:var(--err)}
-.actions{display:flex;flex-wrap:wrap;gap:10px}
-button,a.button{font:inherit;font-weight:650;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;padding:0 18px;border-radius:10px;border:1px solid transparent;background:var(--accent);color:var(--accent-ink);text-decoration:none;cursor:pointer;transition:filter .15s}
-button:hover,a.button:hover{filter:brightness(1.08)}
-button:disabled{opacity:.55;cursor:progress}
-button.secondary{background:var(--surface-2);color:var(--text);border-color:var(--border)}
-button.ghost{background:transparent;color:var(--muted);min-height:34px;padding:0 12px;border-color:var(--border)}
-[hidden]{display:none!important}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.pinbox{margin-top:18px;padding:18px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);text-align:center}
-.pinbox p{margin:0 0 10px;color:var(--muted)}
-.pin{display:block;margin:4px 0 16px;font:700 2rem/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.2em;color:var(--text);user-select:all;overflow-wrap:anywhere}
-.pinbox .hint{margin:14px 0 0;font-size:.9rem;display:flex;align-items:center;justify-content:center;gap:8px}
-.spinner{flex:none;width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite}
-.empty{color:var(--muted)}
-.server{padding:16px 0;border-top:1px solid var(--border)}
-.server:first-child{border-top:0;padding-top:4px}
-.server-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.server small{display:block;color:var(--muted)}
-.result{margin-top:12px;color:var(--muted);font-size:.95rem}
-.result:empty{display:none}
-.result.error{color:var(--err)}
-.result .via{margin:0 0 8px;overflow-wrap:anywhere}
-.libs{list-style:none;padding:0;margin:0;display:grid;gap:8px}
-.lib{border:1px solid var(--border);border-radius:12px;background:var(--surface-2);padding:10px 12px}
-.lib-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.lib-name{font-weight:600;color:var(--text)}
-button.small{min-height:34px;padding:0 12px;font-size:.9rem}
-.create{margin-top:12px;display:grid;gap:12px}
-.create label{display:grid;gap:6px;font-size:.9rem;color:var(--muted)}
-.create input[type=text],.create input[type=number],.create select{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:0 10px;min-height:40px;width:100%;min-width:0}
-.create .choice{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--text);font-size:.95rem}
-.create .choice input[type=number]{width:96px;min-height:34px}
-.create .choice input[type=radio]{accent-color:var(--accent);margin:0}
-.section-title{margin:6px 0 0;font-size:.75rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
-.form{display:grid;gap:10px}
-.opts{display:grid;gap:8px}
-.group{display:grid;gap:10px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--surface)}
-.group.nested{background:var(--surface-2)}
-.group-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--muted);font-size:.9rem}
-.group-head select{width:auto!important;min-height:34px!important}
-.rules{display:grid;gap:8px}
-.rules:empty{display:none}
-.rule{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(9.5em,1fr) minmax(0,1.1fr) auto;gap:6px;align-items:center}
-.rule select,.rule input[type=text],.rule input[type=number]{font-size:.92rem;padding:0 8px}
-.rule .value{display:block;min-width:0}
-@media (max-width:600px){.rule{grid-template-columns:1fr 1fr}.rule .value{grid-column:1 / 2}}
-.inline-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-button.icon{width:34px;padding:0}
-.note{margin:0;font-size:.85rem;color:var(--muted)}
-.note.error{color:var(--err)}
-progress{width:100%;height:8px;appearance:none;border:0;border-radius:99px;overflow:hidden;background:var(--border)}
-progress::-webkit-progress-bar{background:var(--border)}
-progress::-webkit-progress-value{background:var(--accent);border-radius:99px}
-progress::-moz-progress-bar{background:var(--accent)}
-.job{margin:0;color:var(--muted);overflow-wrap:anywhere}
-.job:empty{display:none}
-.job.ok{color:var(--text)}
-.job.error{color:var(--err)}
-footer{margin-top:28px;color:var(--muted);font-size:.85rem;text-align:center}
-@keyframes spin{to{transform:rotate(360deg)}}
-progress:not([value]){background:linear-gradient(90deg,var(--border) 0 35%,var(--accent) 35% 65%,var(--border) 65%) 0 0/300% 100%;animation:slide 1.4s linear infinite}
-progress:not([value])::-webkit-progress-bar{background:transparent}
-progress:not([value])::-moz-progress-bar{background:transparent}
-.activejob{margin-bottom:16px;padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);display:grid;gap:10px}
-.activejob strong{color:var(--text)}
-@keyframes slide{from{background-position:100% 0}to{background-position:0 0}}
-@keyframes pulse{50%{opacity:.35}}
-@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-</style>
+<link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<main>
-<header class="hero">
-  <div class="mark" aria-hidden="true">
-    <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>
-  </div>
-  <div class="hero-text">
-    <h1>Plexamp True Random</h1>
-    <p class="lede">Connect your Plex account, pick a music library, and get a playlist in truly random order.</p>
-  </div>
-  <div class="theme" role="group" aria-label="Theme">
-    <button type="button" data-theme-choice="auto">Auto</button>
-    <button type="button" data-theme-choice="light">Light</button>
-    <button type="button" data-theme-choice="dark">Dark</button>
-  </div>
+<main class="shell">
+<header class="topbar">
+  <a class="brand" href="/" aria-label="Echolivity home"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 14V10m4 8V6m4 12V4m4 14V8m4 6v-4"/></svg></span> ECHOLIVITY</a>
+  <div class="top-meta"><span class="live-dot"></span> LOCAL AUDIO TOOL</div>
 </header>
-<p class="notice">Early preview: playlist creation hasn’t been tested against a real Plex server yet.</p>
-
-<section class="card" id="step-connect" aria-labelledby="h-connect">
-  <div class="card-head"><span class="step">1</span><h2 id="h-connect">Connect to Plex</h2></div>
+<section class="hero">
+  <div><div class="eyebrow">A different kind of shuffle</div><h1>Your library.<br><em>Unpredictable.</em></h1>
+  <p class="hero-copy">Give every track in your Plex music library a fair chance. Generate a genuinely randomized playlist, in a fixed order, ready for Plexamp.</p>
+  <p class="hero-note">CRYPTOGRAPHIC RANDOMNESS&nbsp; / &nbsp;YOUR MUSIC&nbsp; / &nbsp;NO ALGORITHM</p></div>
+  <div class="visual" aria-label="Abstract vinyl record illustration"><div class="orbit"></div><div class="disc"><div class="disc-label">TRUE<br>RANDOM</div></div><div class="visual-caption"><span>Fisher–Yates</span><strong>01 — INFINITE REPLAY</strong></div></div>
+</section>
+<div class="section-label">Get started <span> / </span> Your music, in a new order</div>
+<div class="workspace">
+<section class="panel" id="step-connect" aria-labelledby="h-connect">
+  <div class="panel-head"><div><div class="panel-kicker">01 / Authentication</div><h2 id="h-connect">Connect to Plex</h2></div><div class="theme" role="group" aria-label="Theme">
+    <button type="button" data-theme-choice="auto">Auto</button><button type="button" data-theme-choice="light">Light</button><button type="button" data-theme-choice="dark">Dark</button>
+  </div></div>
+  <p class="panel-desc">Authorize securely through Plex. Your password never touches this app.</p>
   <p id="status" class="status" data-tone="idle" role="status" aria-live="polite">Checking for a saved Plex sign-in…</p>
-  <div class="actions">
-    <button id="connect">Connect to Plex</button>
-    <button id="disconnect" class="secondary" hidden>Disconnect</button>
-  </div>
-  <div id="pinbox" class="pinbox" hidden>
-    <p>Approve this code on the Plex sign-in page:</p>
-    <code id="pin" class="pin"></code>
-    <a id="authorize" class="button" target="_blank" rel="noopener noreferrer">Open Plex to approve</a>
-    <p class="hint"><span class="spinner" aria-hidden="true"></span>Keep this page open. It updates once you approve.</p>
-  </div>
+  <div class="actions"><button id="connect">Connect your account <span aria-hidden="true">↗</span></button><button id="disconnect" class="secondary" hidden>Disconnect</button></div>
+  <div id="pinbox" class="pinbox" hidden><p>Enter this code on the official Plex sign-in page</p><code id="pin" class="pin"></code>
+    <a id="authorize" class="button" target="_blank" rel="noopener noreferrer">Continue to Plex ↗</a>
+    <p class="hint"><span class="spinner" aria-hidden="true"></span>Waiting for approval. Keep this page open.</p></div>
 </section>
-
-<section class="card" aria-labelledby="h-servers">
-  <div class="card-head"><span class="step">2</span><h2 id="h-servers">Your Plex servers</h2><button id="refresh" class="ghost" hidden>Refresh</button></div>
-  <div id="activejob" class="activejob" hidden aria-live="polite">
-    <strong id="activejob-title"></strong>
-    <progress id="activejob-bar"></progress>
-    <p id="activejob-msg" class="job"></p>
-  </div>
-  <div id="servers" class="empty">Connect to Plex to see your servers.</div>
+<section class="panel" aria-labelledby="h-servers">
+  <div class="panel-head"><div><div class="panel-kicker">02 / Your collection</div><h2 id="h-servers">Choose a library</h2></div><button id="refresh" class="ghost" hidden>Refresh ↻</button></div>
+  <p class="panel-desc">Select a Plex server, find your music library, and create its randomized playlist.</p>
+  <div id="activejob" class="activejob" hidden aria-live="polite"><strong id="activejob-title"></strong><progress id="activejob-bar"></progress><p id="activejob-msg" class="job"></p></div>
+  <div id="servers" class="empty">Your available Plex servers will appear here after connecting.</div>
 </section>
-
-<footer>Runs only on this computer. Plex sign-ins are kept in Windows Credential Manager and never shown on this page.</footer>
+</div>
+<div class="trust-note"><span class="trust-symbol">i</span><span>Early preview — playlist creation has been tested against a simulated Plex server. Real-server verification is still pending.</span></div>
+<footer class="footer"><span><strong>ECHOLIVITY</strong> &nbsp; / &nbsp; PLEXAMP TRUE RANDOM</span><span>Runs locally · Credentials stay on this device</span></footer>
 </main>
+
 <script>
 const $=s=>document.querySelector(s);
 function applyTheme(choice){
