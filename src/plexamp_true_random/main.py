@@ -553,19 +553,21 @@ function radio(name,value,checked,text){
 function valueInput(ctx,field){
   const box=el('span','value');let get;
   if(field.type==='tag'){
-    const input=textInput('Loading…'),list=el('datalist');
-    list.id='choices'+(++uid);input.setAttribute('list',list.id);input.setAttribute('aria-label',field.title);
-    let choices=[];
+    const select=el('select');select.setAttribute('aria-label',field.title);select.disabled=true;
+    const placeholder=opt('','Loading '+field.title.toLowerCase()+'…');placeholder.disabled=true;placeholder.selected=true;
+    select.append(placeholder);
+    let failed=false;
     choicesFor(ctx.server,ctx.lib,field.key).then(c=>{
-      choices=c;input.placeholder='Type or pick…';
-      list.replaceChildren(...c.map(x=>opt(x.title,x.title)));
-    }).catch(()=>{input.placeholder='Couldn’t load values'});
-    box.append(input,list);
+      const sorted=[...c].sort((a,b)=>a.title.localeCompare(b.title,undefined,{sensitivity:'base'}));
+      placeholder.textContent=sorted.length?'Choose…':'No values in this library';
+      select.replaceChildren(placeholder,...sorted.map(x=>opt(x.key,x.title)));
+      select.disabled=!sorted.length;
+    }).catch(()=>{failed=true;placeholder.textContent='Couldn’t load values'});
+    box.append(select);
     get=()=>{
-      const wanted=input.value.trim().toLowerCase();
-      const hit=choices.find(x=>x.title.toLowerCase()===wanted);
-      if(!hit)throw new Error('Choose a value for '+field.title+' from the list');
-      return hit.key;
+      if(failed)throw new Error('The values for '+field.title+' couldn’t be loaded. Try another field or Refresh.');
+      if(!select.value)throw new Error('Choose a value for '+field.title);
+      return select.value;
     };
   }else if(field.type==='boolean'){
     const select=el('select');select.append(opt('1','yes'),opt('0','no'));box.append(select);get=()=>select.value;
