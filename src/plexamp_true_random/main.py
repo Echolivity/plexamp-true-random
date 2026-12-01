@@ -393,6 +393,9 @@ _HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <title>Plexamp True Random</title>
+<script>
+try{const t=localStorage.getItem('theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch{}
+</script>
 <style>
 :root{
   --bg:#0f1115;--surface:#171a21;--surface-2:#1f232c;--border:#2b303b;
@@ -403,13 +406,19 @@ _HTML = """<!doctype html>
   background:var(--bg);color:var(--text);
 }
 @media (prefers-color-scheme:light){
-  :root{color-scheme:light;--bg:#f5f5f3;--surface:#fff;--surface-2:#f0f0ed;--border:#e0e0db;
+  :root:not([data-theme=dark]){color-scheme:light;--bg:#f5f5f3;--surface:#fff;--surface-2:#f0f0ed;--border:#e0e0db;
     --text:#18181b;--muted:#5b5b63;--ok:#16a34a;--err:#b91c1c}
 }
+:root[data-theme=light]{color-scheme:light;--bg:#f5f5f3;--surface:#fff;--surface-2:#f0f0ed;--border:#e0e0db;
+  --text:#18181b;--muted:#5b5b63;--ok:#16a34a;--err:#b91c1c}
+.theme{margin-left:auto;align-self:flex-start;display:inline-flex;padding:3px;gap:2px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
+.theme button{min-height:30px;padding:0 10px;font-size:.85rem;font-weight:600;background:transparent;color:var(--muted);border-radius:7px}
+.theme button[aria-pressed=true]{background:var(--surface-2);color:var(--text);box-shadow:inset 0 0 0 1px var(--border)}
 *{box-sizing:border-box}
 body{margin:0}
 main{max-width:720px;margin:0 auto;padding:clamp(28px,8vh,72px) 20px 48px}
-.hero{display:flex;gap:16px;align-items:center}
+.hero{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+.hero-text{flex:1 1 260px;min-width:0}
 .mark{flex:none;width:48px;height:48px;border-radius:12px;display:grid;place-items:center;background:var(--accent);color:var(--accent-ink)}
 h1{margin:0;font-size:clamp(1.6rem,4vw,2.1rem);letter-spacing:-.03em;line-height:1.15}
 .lede{margin:.25rem 0 0;color:var(--muted)}
@@ -502,9 +511,14 @@ progress:not([value])::-moz-progress-bar{background:transparent}
   <div class="mark" aria-hidden="true">
     <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>
   </div>
-  <div>
+  <div class="hero-text">
     <h1>Plexamp True Random</h1>
     <p class="lede">Connect your Plex account, pick a music library, and get a playlist in truly random order.</p>
+  </div>
+  <div class="theme" role="group" aria-label="Theme">
+    <button type="button" data-theme-choice="auto">Auto</button>
+    <button type="button" data-theme-choice="light">Light</button>
+    <button type="button" data-theme-choice="dark">Dark</button>
   </div>
 </header>
 <p class="notice">Early preview: playlist creation hasn’t been tested against a real Plex server yet.</p>
@@ -538,6 +552,14 @@ progress:not([value])::-moz-progress-bar{background:transparent}
 </main>
 <script>
 const $=s=>document.querySelector(s);
+function applyTheme(choice){
+  if(choice==='light'||choice==='dark')document.documentElement.dataset.theme=choice;
+  else delete document.documentElement.dataset.theme;
+  document.querySelectorAll('[data-theme-choice]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.themeChoice===choice)));
+  try{if(choice==='auto')localStorage.removeItem('theme');else localStorage.setItem('theme',choice)}catch{}
+}
+document.querySelectorAll('[data-theme-choice]').forEach(b=>{b.onclick=()=>applyTheme(b.dataset.themeChoice)});
+applyTheme(document.documentElement.dataset.theme||'auto');
 const statusEl=$('#status'),pinbox=$('#pinbox'),serversEl=$('#servers');
 const connectBtn=$('#connect'),disconnectBtn=$('#disconnect'),refreshBtn=$('#refresh');
 let pollTimer=null;

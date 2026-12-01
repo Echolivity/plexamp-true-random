@@ -24,7 +24,12 @@ def rule(field, operator, *values):
 def test_schema_lists_supported_track_fields_with_choice_paths():
     keys = [f.key for f in SCHEMA.fields]
     # track.mood has no matching Filter for choices; track.thing has an unknown type
-    assert keys == ["track.title", "album.genre", "album.year", "track.userRating", "track.addedAt"]
+    assert keys == [
+        "track.title", "album.genre", "album.year", "track.userRating", "track.addedAt",
+        # added because Plex accepts them without listing them
+        "track.duration", "track.index", "track.ratingCount", "track.lastRatedAt", "track.label",
+    ]
+    assert SCHEMA.field("track.label").choices_path == "/library/sections/7/label?type=10"
     assert SCHEMA.field("album.genre").choices_path == "/library/sections/7/genre?type=9"
     assert [o.key for o in SCHEMA.operators["integer"]] == ["=", "!=", ">>=", "<<="]
     public = SCHEMA.public()

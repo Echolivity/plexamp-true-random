@@ -31,6 +31,17 @@ MAX_VALUES = 50
 
 FilterParams = list[tuple[str, str]]
 
+# Track fields Plex accepts but does not list in its Meta block (the same set
+# python-plexapi adds). Label values come from the section's label list.
+HIDDEN_TRACK_FIELDS = (
+    ("track.duration", "Duration", "integer"),
+    ("track.index", "Track Number", "integer"),
+    ("track.ratingCount", "Rating Count", "integer"),
+    ("track.lastRatedAt", "Track Last Rated", "date"),
+    ("track.label", "Track Label", "tag"),
+)
+_SECTION_PATH = re.compile(r"(/library/sections/[0-9]+)/")
+
 _RELATIVE_DATE = re.compile(r"-?\d+(mon|[smhdwy])")
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NUMBER = re.compile(r"-?\d+(\.\d+)?")
@@ -126,6 +137,17 @@ def parse_filter_schema(root: ET.Element) -> FilterSchema:
                 choices_path=choices_path,
             )
         )
+    section = _SECTION_PATH.match(track_type.attrib.get("key", ""))
+    known = {f.key for f in fields}
+    for key, title, field_type in HIDDEN_TRACK_FIELDS:
+        if key in known or not operators.get(field_type):
+            continue
+        choices_path = None
+        if field_type == "tag":
+            if section is None:
+                continue
+            choices_path = f"{section[1]}/{key.split('.')[1]}?type=10"
+        fields.append(FilterField(key, title, field_type, None, choices_path))
     return FilterSchema(fields=tuple(fields), operators=operators)
 
 
