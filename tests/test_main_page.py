@@ -21,6 +21,10 @@ def test_landing_page_serves_html_with_required_controls():
     for endpoint in ("/api/plex/connect", "/api/plex/pin/", "/api/plex/servers",
                      "/api/plex/libraries/", "/api/plex/disconnect"):
         assert endpoint in html
+    assert 'href="/static/app.css"' in html
+    styles = TestClient(app).get("/static/app.css")
+    assert styles.status_code == 200
+    assert "Your library." not in styles.text
 
 
 def test_landing_page_does_not_use_inner_html():
