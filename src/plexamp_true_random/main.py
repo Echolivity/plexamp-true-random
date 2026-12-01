@@ -3,17 +3,28 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import pathlib
 import secrets
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, dataclass, field, fields
 from datetime import date
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException, Path, Query
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Path, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .phone import (
+    COOKIE_NAME,
+    PHONE_PUBLIC,
+    PairingError,
+    PhoneAccess,
+    PhoneAccessError,
+    is_phone_listener,
+    phone_route_allowed,
+)
 from .playlist import (
     APP_MARKER,
     EmptyLibraryError,
@@ -29,11 +40,54 @@ from .plex.discovery import PlexServerResource, discover_servers, rank_connectio
 from .plex.filters import FilterError, FilterSchema, compile_filters
 from .secure_store import WindowsCredentialStore
 
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # Bring phone access back up if it was on when the app last ran.
+    try:
+        _phone.load()
+        if _phone.enabled:
+            await _phone.start(app)
+    except (RuntimeError, PhoneAccessError):
+        pass  # shown on the PC page; the normal app still starts
+    yield
+    await _phone.stop()
+
+
 app = FastAPI(
     title="Plexamp True Random",
     description="Create unbiased, ordered randomized playlists for Plexamp.",
     version="0.1.0",
+    lifespan=_lifespan,
 )
+
+_phone = PhoneAccess(lambda: _credential_store())
+
+
+@app.middleware("http")
+async def phone_guard(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Requests on the phone listener need a paired session and an allowed route."""
+    if not is_phone_listener(request.scope):
+        return await call_next(request)
+    if not _phone.host_allowed(request.headers.get("host", "")):
+        return JSONResponse({"detail": "Unexpected host"}, status_code=421)
+    path = request.url.path
+    if path in PHONE_PUBLIC or path.startswith("/static/"):  # styles/scripts hold nothing private
+        return await call_next(request)
+    if not phone_route_allowed(path):
+        return JSONResponse({"detail": "Not available from a phone"}, status_code=403)
+    try:
+        paired = _phone.session_valid(request.cookies.get(COOKIE_NAME))
+    except RuntimeError:
+        paired = False
+    if not paired:
+        if path.startswith("/api/"):
+            return JSONResponse({"detail": "This phone isn't paired"}, status_code=401)
+        return RedirectResponse("/pair", status_code=303)
+    return await call_next(request)
+
 
 app.mount("/static", StaticFiles(directory=pathlib.Path(__file__).with_name("static")), name="static")
 
@@ -363,6 +417,82 @@ async def replaceable_playlists(machine_identifier: MachineId) -> list[dict[str,
     ]
 
 
+@app.get("/api/session")
+def session_info(request: Request) -> dict[str, bool]:
+    return {"phone": is_phone_listener(request.scope)}
+
+
+def _phone_state() -> dict[str, Any]:
+    try:
+        _phone.load()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return _phone.public()
+
+
+@app.get("/api/phone")
+def phone_status() -> dict[str, Any]:
+    return _phone_state()
+
+
+@app.post("/api/phone/enable")
+async def phone_enable() -> dict[str, Any]:
+    try:
+        await _phone.enable(app)
+    except RuntimeError as exc:  # includes PhoneAccessError
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return _phone_state()
+
+
+@app.post("/api/phone/disable")
+async def phone_disable() -> dict[str, Any]:
+    try:
+        await _phone.disable()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return _phone_state()
+
+
+@app.post("/api/phone/code")
+def phone_new_code() -> dict[str, Any]:
+    if not _phone.running:
+        raise HTTPException(status_code=409, detail="Turn on phone access first")
+    _phone.new_code()
+    return _phone_state()
+
+
+@app.delete("/api/phone/devices/{device_id}")
+def phone_remove_device(device_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$")]) -> dict[str, Any]:
+    if not _phone.remove_device(device_id):
+        raise HTTPException(status_code=404, detail="That phone isn't paired")
+    return _phone_state()
+
+
+class PairRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=12)
+
+
+@app.post("/api/phone/pair")
+def phone_pair(body: PairRequest, request: Request, response: Response) -> dict[str, bool]:
+    if not is_phone_listener(request.scope):
+        raise HTTPException(status_code=404, detail="Pair from your phone")
+    try:
+        token = _phone.pair(body.code, request.headers.get("user-agent", ""))
+    except PairingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    response.set_cookie(
+        COOKIE_NAME, token, max_age=365 * 24 * 3600, httponly=True, samesite="strict", path="/"
+    )
+    return {"paired": True}
+
+
+@app.get("/pair", response_class=HTMLResponse)
+def pair_page() -> str:
+    return _PAIR_HTML
+
+
 @app.get("/api/plex/playlists/active")
 def active_playlist_job() -> dict[str, Any]:
     """Return the running playlist job, if any, so a reloaded page can reattach."""
@@ -419,6 +549,7 @@ document.documentElement.dataset.themeChoice=(t==='light'||t==='dark')?t:'auto'}
 </section>
 <div class="section-label">Get started <span> / </span> Your music, in a new order</div>
 <div class="workspace">
+<div class="column">
 <section class="panel" id="step-connect" aria-labelledby="h-connect">
   <div class="panel-head"><div><div class="panel-kicker">01 / Authentication</div><h2 id="h-connect">Connect to Plex</h2></div><div class="theme" role="group" aria-label="Theme">
     <button type="button" data-theme-choice="auto">Auto</button><button type="button" data-theme-choice="light">Light</button><button type="button" data-theme-choice="dark">Dark</button>
@@ -430,6 +561,21 @@ document.documentElement.dataset.themeChoice=(t==='light'||t==='dark')?t:'auto'}
     <a id="authorize" class="button" target="_blank" rel="noopener noreferrer">Continue to Plex ↗</a>
     <p class="hint"><span class="spinner" aria-hidden="true"></span>Waiting for approval. Keep this page open.</p></div>
 </section>
+<section class="panel" id="phone-panel" aria-labelledby="h-phone">
+  <div class="panel-head"><div><div class="panel-kicker">03 / On your phone</div><h2 id="h-phone">Phone access</h2></div></div>
+  <p class="panel-desc">Create playlists from your phone’s browser while it’s on the same Wi-Fi as this PC. Off until you switch it on.</p>
+  <p id="phone-status" class="status" data-tone="idle" aria-live="polite">Checking…</p>
+  <div class="actions"><button id="phone-toggle" class="secondary">Turn on phone access</button></div>
+  <div id="phone-pairing" class="pinbox" hidden>
+    <p>On your phone, open</p><code id="phone-url" class="pin phone-url"></code>
+    <p>then enter this pairing code</p><code id="phone-code" class="pin"></code>
+    <p id="phone-code-note" class="note"></p>
+    <button id="phone-newcode" class="ghost small" type="button">New code</button>
+  </div>
+  <ul id="phone-devices" class="phone-devices"></ul>
+  <p class="note">The first time, Windows may ask whether Python can use the network. Allow <strong>Private networks</strong> only.</p>
+</section>
+</div>
 <section class="panel" aria-labelledby="h-servers">
   <div class="panel-head"><div><div class="panel-kicker">02 / Your collection</div><h2 id="h-servers">Choose a library</h2></div><button id="refresh" class="ghost" hidden>Refresh ↻</button></div>
   <p class="panel-desc">Select a Plex server, find your music library, and create its randomized playlist.</p>
@@ -789,7 +935,94 @@ refreshBtn.onclick=async()=>{
   await loadServers();refreshBtn.disabled=false;
 };
 
-loadServers();
+let isPhone=false;
+async function loadPhone(){
+  const st=$('#phone-status');
+  try{renderPhone(await api('/api/phone'))}catch(e){st.textContent=e.message;st.dataset.tone='error'}
+}
+function renderPhone(s){
+  const st=$('#phone-status'),toggle=$('#phone-toggle'),pairing=$('#phone-pairing');
+  if(s.error){st.textContent=s.error;st.dataset.tone='error'}
+  else if(s.running){st.textContent='Phone access is on.';st.dataset.tone='ok'}
+  else{st.textContent='Phone access is off.';st.dataset.tone='idle'}
+  toggle.textContent=s.running?'Turn off phone access':'Turn on phone access';
+  pairing.hidden=!s.running;
+  if(s.running){
+    $('#phone-url').textContent=s.url;
+    $('#phone-code').textContent=s.code?s.code.slice(0,3)+' '+s.code.slice(3):'— — —';
+    $('#phone-code-note').textContent=s.code
+      ?'Valid for '+Math.max(1,Math.round(s.code_expires_in/60))+' more minutes. One code pairs one phone.'
+      :'No active code. Make a new one to pair another phone.';
+  }
+  const list=$('#phone-devices');list.replaceChildren();
+  s.devices.forEach(d=>{
+    const li=el('li'),remove=el('button','ghost small','Remove');remove.type='button';
+    li.append(el('span',null,d.name+' · paired '+new Date(d.paired_at).toLocaleDateString()),remove);
+    remove.onclick=async()=>{
+      if(!confirm('Remove '+d.name+'? It will need a new code to pair again.'))return;
+      try{renderPhone(await api('/api/phone/devices/'+encodeURIComponent(d.id),{method:'DELETE'}))}catch(e){alert(e.message)}
+    };
+    list.append(li);
+  });
+}
+$('#phone-toggle').onclick=async()=>{
+  const btn=$('#phone-toggle'),on=btn.textContent.startsWith('Turn off');btn.disabled=true;
+  try{renderPhone(await api('/api/phone/'+(on?'disable':'enable'),{method:'POST'}))}
+  catch(e){const st=$('#phone-status');st.textContent=e.message;st.dataset.tone='error'}
+  finally{btn.disabled=false}
+};
+$('#phone-newcode').onclick=async()=>{try{renderPhone(await api('/api/phone/code',{method:'POST'}))}catch(e){alert(e.message)}};
+
+(async()=>{
+  try{isPhone=(await api('/api/session')).phone}catch{}
+  if(isPhone){document.body.classList.add('phone-mode');$('#phone-panel').remove()}
+  await loadServers();
+  if(isPhone&&connectBtn.textContent==='Connect to Plex')say('Sign in to Plex on your PC first.');
+  if(!isPhone){loadPhone();setInterval(()=>{if(!document.hidden)loadPhone()},15000)}
+})();
+</script>
+</body>
+</html>
+"""
+
+
+_PAIR_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pair this phone · Plexamp True Random</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+.pair{max-width:420px;margin:10vh auto;padding:0 18px}
+.pair form{display:grid;gap:14px;margin-top:16px}
+.pair input{width:100%;font:600 30px 'DM Mono',monospace;letter-spacing:.3em;text-align:center;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.pair .err{color:var(--red);margin:0;min-height:1.4em}
+</style>
+</head>
+<body>
+<main class="pair"><div class="panel">
+<div class="panel-kicker">Plexamp True Random</div>
+<h2>Pair this phone</h2>
+<p class="panel-desc">Enter the 6-digit code shown on your PC under <strong>Phone access</strong>.</p>
+<form id="pair-form">
+<input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required aria-label="Pairing code">
+<button type="submit">Pair phone</button>
+<p id="msg" class="err" role="alert"></p>
+</form>
+</div></main>
+<script>
+document.getElementById('pair-form').onsubmit=async e=>{
+  e.preventDefault();
+  const msg=document.getElementById('msg');msg.textContent='';
+  const code=document.getElementById('code').value.split(' ').join('');
+  try{
+    const r=await fetch('/api/phone/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+    if(r.ok){location.href='/';return}
+    let d={};try{d=await r.json()}catch{}
+    msg.textContent=typeof d.detail==='string'?d.detail:'Pairing failed. Check the code and try again.';
+  }catch{msg.textContent='Couldn’t reach your PC. Is it on and running the app?'}
+};
 </script>
 </body>
 </html>

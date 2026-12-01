@@ -23,6 +23,14 @@ Double-click **`Start Plexamp True Random.bat`** in the project folder. It updat
 
 To start it from your desktop, right-click the file and choose **Send to → Desktop (create shortcut)**.
 
+## Use it from your phone
+
+1. On the PC, under **Phone access**, choose **Turn on phone access**. The first time, Windows may ask whether Python can use the network: allow **Private networks** only.
+2. On your phone, connected to the same Wi-Fi, open the address shown (for example `http://192.168.100.98:8766/`) and enter the 6-digit pairing code.
+3. Create playlists as on the PC. They appear in Plexamp as usual.
+
+Phone access is off until you turn it on, and the PC must be on and running the app. Each phone pairs once; you can remove paired phones on the PC. A phone can browse libraries and create or replace playlists, but it can't sign in to or out of Plex, manage phone access, or see any Plex token. Codes expire after 10 minutes and are cancelled after 5 wrong attempts. Traffic between phone and PC is plain HTTP on your home network.
+
 ## Windows quick start
 
 Requires Python 3.11 or newer.
