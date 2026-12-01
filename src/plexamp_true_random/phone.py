@@ -129,11 +129,11 @@ def is_phone_listener(scope: dict[str, Any]) -> bool:
 def phone_route_allowed(path: str) -> bool:
     if path in PHONE_ALLOWED_EXACT or path.startswith(PHONE_ALLOWED_PREFIXES):
         return True
-    if path == "/api/cycles":
+    if path in {"/api/cycles", "/api/presets"}:
         return True
     parts = path.split("/")
-    # /api/cycles/{id}/next: refreshing a cycle is allowed; removing one is PC-only
-    if len(parts) == 5 and parts[1:3] == ["api", "cycles"] and parts[4] == "next":
+    # Refreshing a cycle or preset is allowed from a phone; removing one is PC-only.
+    if len(parts) == 5 and parts[1] == "api" and (parts[2], parts[4]) in {("cycles", "next"), ("presets", "run")}:
         return True
     # /api/plex/servers/{machine_identifier}/playlists
     return len(parts) == 6 and parts[1:4] == ["api", "plex", "servers"] and parts[5] == "playlists"

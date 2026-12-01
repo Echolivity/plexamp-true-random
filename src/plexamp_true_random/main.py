@@ -45,6 +45,7 @@ from .plex.auth import PlexDeviceKey, PlexPin, PlexPinClient
 from .plex.client import PlexClient, PlexError
 from .plex.discovery import PlexServerResource, discover_servers, rank_connections
 from .plex.filters import FilterError, FilterSchema, compile_filters
+from .presets import PresetStore, new_preset, record_run, run_preset
 from .secure_store import WindowsCredentialStore
 
 
@@ -235,6 +236,8 @@ class _PlaylistJob:
     cycle_total: int | None = None
     cycle_number: int | None = None
     skipped: int = 0
+    preset_id: str | None = None
+    duplicates_skipped: int = 0
     task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
@@ -243,6 +246,7 @@ class _PlaylistJob:
 
 _jobs: dict[str, _PlaylistJob] = {}
 _cycles = CycleStore(default_data_dir())
+_presets = PresetStore(default_data_dir())
 
 
 class PlaylistRequest(BaseModel):
@@ -255,6 +259,9 @@ class PlaylistRequest(BaseModel):
     spacing_window: int = Field(default=3, ge=1, le=50)
     replace_playlist_key: str | None = Field(default=None, pattern=r"^[0-9]+$", max_length=20)
     cycle_size: int | None = Field(default=None, ge=1, le=MAX_CYCLE_SIZE)
+    save_preset: bool = False
+    dedupe: Literal["exact", "versions"] | None = None
+    description: str = Field(default="", max_length=300)
 
 
 class FilterCountRequest(BaseModel):
@@ -373,6 +380,8 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
             status_code=422,
             detail="A rolling cycle can't be combined with a sample size, spacing or replacing",
         )
+    if request.cycle_size and request.save_preset:
+        raise HTTPException(status_code=422, detail="Rolling cycles are saved automatically")
     server, token = _server_and_token(request.machine_identifier)
     mid = server.machine_identifier
     title = request.title.strip() or f"True Random {date.today().isoformat()}"
@@ -385,7 +394,8 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
             result = await start_cycle(
                 client, _cycles, machine_identifier=mid, library_key=request.library_key,
                 title=title, chunk_size=request.cycle_size, filters=filters,
-                filters_tree=request.filters if filtered else None, on_progress=progress,
+                filters_tree=request.filters if filtered else None, dedupe=request.dedupe,
+                on_progress=progress,
             )
             _record_cycle(job, result)
             return
@@ -394,6 +404,7 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
             limit=request.limit,
             spacing=Spacing(request.spacing, request.spacing_window) if request.spacing else None,
             replace_playlist_key=request.replace_playlist_key,
+            dedupe=request.dedupe,
         )
         made = await create_shuffled_playlist(
             client, machine_identifier=mid, library_key=request.library_key,
@@ -401,6 +412,15 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
         )
         job.playlist_key, job.track_count = made.playlist_key, made.track_count
         job.title, job.replaced = made.title, bool(request.replace_playlist_key)
+        job.duplicates_skipped = made.duplicates_skipped
+        if request.save_preset:
+            preset = new_preset(
+                title=made.title, machine_identifier=mid, library_key=request.library_key,
+                filters=request.filters if filtered else None, limit=request.limit,
+                spacing=request.spacing, spacing_window=request.spacing_window,
+                dedupe=request.dedupe, description=request.description.strip(),
+            )
+            job.preset_id = record_run(_presets, preset, made).id
 
     _start_job(job, server, token, make_playlist, filtered=filtered)
     return job.public()
@@ -416,6 +436,45 @@ async def cancel_playlist_job(job_id: str) -> dict[str, Any]:
         job.task.cancel()
         await asyncio.wait([job.task], timeout=5)
     return job.public()
+
+
+@app.get("/api/presets")
+def list_presets() -> list[dict[str, Any]]:
+    return [preset.public() for preset in _presets.list()]
+
+
+@app.post("/api/presets/{preset_id}/run", status_code=202)
+async def refresh_preset(preset_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$")]) -> dict[str, Any]:
+    """Shuffle again with the preset's settings, replacing its playlist's tracks."""
+    _ensure_idle()
+    try:
+        preset = _presets.load(preset_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="That preset no longer exists on this PC") from exc
+    server, token = _server_and_token(preset.machine_identifier)
+    job = _PlaylistJob(job_id=secrets.token_urlsafe(8), title=preset.title, preset_id=preset.id)
+
+    async def refresh(client: PlexClient, progress: Callable[[Progress], None]) -> None:
+        async def filters() -> list[tuple[str, str]]:
+            return await _compiled_filters(client, preset.machine_identifier, preset.library_key, preset.filters)
+
+        saved, made = await run_preset(client, _presets, preset_id, filters=filters, on_progress=progress)
+        job.playlist_key, job.track_count, job.title = made.playlist_key, made.track_count, made.title
+        job.replaced = saved.playlist_key == preset.playlist_key
+        job.duplicates_skipped = made.duplicates_skipped
+
+    _start_job(job, server, token, refresh, filtered=bool(preset.filters))
+    return job.public()
+
+
+@app.delete("/api/presets/{preset_id}")
+def remove_preset(preset_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$")]) -> dict[str, bool]:
+    """Forget a preset on this PC. Its playlist stays in Plex."""
+    try:
+        _presets.delete(preset_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="That preset no longer exists on this PC") from exc
+    return {"removed": True}
 
 
 @app.get("/api/cycles")
@@ -702,6 +761,7 @@ document.documentElement.dataset.themeChoice=(t==='light'||t==='dark')?t:'auto'}
   <div class="panel-head"><div><div class="panel-kicker">02 / Your collection</div><h2 id="h-servers">Choose a library</h2></div><button id="refresh" class="ghost" hidden>Refresh ↻</button></div>
   <p class="panel-desc">Select a Plex server, find your music library, and create its randomized playlist.</p>
   <div id="activejob" class="activejob" hidden aria-live="polite"><strong id="activejob-title"></strong><progress id="activejob-bar"></progress><p id="activejob-msg" class="job"></p><button id="activejob-stop" class="ghost small" type="button" hidden>Stop</button></div>
+  <div id="presets" class="cycles" hidden></div>
   <div id="cycles" class="cycles" hidden></div>
   <div id="servers" class="empty">Your available Plex servers will appear here after connecting.</div>
 </section>
@@ -791,10 +851,12 @@ async function watchJob(id,bar,msg){
       if(j.cycle_id){
         msg.textContent='Filled “'+j.title+'” with '+fmt(j.track_count)+' tracks in verified order. Cycle '+j.cycle_number+': '+
           fmt(j.cycle_position)+' of '+fmt(j.cycle_total)+' tracks used.'+(j.skipped?' Skipped '+fmt(j.skipped)+' deleted tracks.':'');
-        loadCycles();
+        loadCycles(j.cycle_id,msg.textContent);  // the list redraws, so pass the message on
       }else{
         msg.textContent=(j.replaced?'Replaced the tracks in “':'Created “')+j.title+'” with '+fmt(j.track_count)+
-          ' tracks in verified random order. Find it under Playlists in Plexamp.';
+          ' tracks in verified random order.'+(j.duplicates_skipped?' Skipped '+fmt(j.duplicates_skipped)+' duplicate copies.':'')+
+          ' Find it under Playlists in Plexamp.';
+        if(j.preset_id)loadPresets(j.preset_id,msg.textContent);
       }
       return true;
     }
@@ -820,7 +882,33 @@ async function runJob(start,bar,msg,stop){
   catch(e){bar.hidden=true;msg.className='job error';msg.textContent=e.message;return false}
   finally{lockControls(false);stop.hidden=true}
 }
-async function loadCycles(){
+async function loadPresets(flashId,flashText){
+  const box=$('#presets');let list=[];
+  try{list=await api('/api/presets')}catch{return}
+  box.replaceChildren();box.hidden=!list.length;
+  if(!list.length)return;
+  box.append(el('p','section-title','Presets'));
+  list.forEach(p=>{
+    const row=el('div','cycle'),head=el('div','cycle-head'),info=el('div');
+    const when=p.last_run_at?'Refreshed '+new Date(p.last_run_at).toLocaleString()+(p.last_track_count!=null?' · '+fmt(p.last_track_count)+' tracks':''):'Not run yet';
+    info.append(el('strong',null,p.title),el('p','cycle-meta',p.description||'All tracks'),el('p','cycle-meta',when));
+    const acts=el('div','cycle-acts');
+    const run=el('button','secondary small','Refresh');run.type='button';run.dataset.lock='';
+    const stop=el('button','ghost small','Stop');stop.type='button';stop.hidden=true;
+    const remove=el('button','ghost small preset-remove','Remove');remove.type='button';remove.dataset.lock='';
+    acts.append(run,stop,remove);head.append(info,acts);
+    const bar=el('progress');bar.hidden=true;
+    const msg=el('p','job');msg.setAttribute('aria-live','polite');
+    if(p.id===flashId){msg.className='job ok';msg.textContent=flashText}
+    run.onclick=()=>runJob(()=>api('/api/presets/'+encodeURIComponent(p.id)+'/run',{method:'POST'}),bar,msg,stop);
+    remove.onclick=async()=>{
+      if(!confirm('Forget the preset “'+p.title+'” on this PC? Its playlist stays in Plex.'))return;
+      try{await api('/api/presets/'+encodeURIComponent(p.id),{method:'DELETE'});loadPresets()}catch(e){msg.className='job error';msg.textContent=e.message}
+    };
+    row.append(head,bar,msg);box.append(row);
+  });
+}
+async function loadCycles(flashId,flashText){
   const box=$('#cycles');let list=[];
   try{list=await api('/api/cycles')}catch{return}
   box.replaceChildren();box.hidden=!list.length;
@@ -838,6 +926,7 @@ async function loadCycles(){
     const meter=el('progress','cycle-meter');meter.max=Math.max(1,c.total);meter.value=c.position;
     const bar=el('progress');bar.hidden=true;
     const msg=el('p','job');msg.setAttribute('aria-live','polite');
+    if(c.id===flashId){msg.className='job ok';msg.textContent=flashText}
     next.onclick=()=>runJob(()=>api('/api/cycles/'+encodeURIComponent(c.id)+'/next',{method:'POST'}),bar,msg,stop);
     remove.onclick=async()=>{
       if(!confirm('Forget the cycle “'+c.title+'” on this PC? Its playlist stays in Plex.'))return;
@@ -903,7 +992,10 @@ function valueInput(ctx,field){
     box.append(input);get=()=>{required(input,field);return input.value.trim()};
   }
   box.querySelectorAll('input,select').forEach(x=>{if(!x.getAttribute('aria-label'))x.setAttribute('aria-label',field.title)});
-  return {box,get};
+  const control=box.querySelector('select,input');
+  const text=()=>control.tagName==='SELECT'?(control.selectedOptions[0]||{}).textContent||'':
+    control.value.trim()+(/duration$/i.test(field.key)?' min':'');
+  return {box,get,text};
 }
 
 function ruleRow(ctx){
@@ -925,6 +1017,7 @@ function ruleRow(ctx){
   fieldSel.onchange=render;remove.onclick=()=>row.remove();
   render();
   row.getTree=()=>({field:fieldSel.value,operator:opSel.value,values:[value.get()]});
+  row.describe=()=>[(fieldSel.selectedOptions[0]||{}).textContent,(opSel.selectedOptions[0]||{}).textContent,value.text()].join(' ');
   return row;
 }
 
@@ -946,6 +1039,11 @@ function groupBox(ctx,nested){
   box.append(head,rules,acts);
   box.addRule=()=>addRule.click();
   box.getTree=()=>({match:match.value,rules:[...rules.children].map(c=>c.getTree()).filter(t=>!t.rules||t.rules.length)});
+  box.describe=()=>{
+    const parts=[...rules.children].map(c=>c.describe()).filter(Boolean);
+    const joined=parts.join(match.value==='all'?' and ':' or ');
+    return nested&&parts.length>1?'('+joined+')':joined;
+  };
   return box;
 }
 
@@ -994,6 +1092,14 @@ function libraryItem(server,lib){
   spacingSel.onchange=()=>{windowLabel.hidden=spacingNote.hidden=!spacingSel.value};
   const spacingBox=el('div','opts');spacingBox.append(spacingSel,windowLabel,spacingNote);
 
+  // Duplicates
+  const dupSel=el('select');dupSel.setAttribute('aria-label','Duplicates');
+  dupSel.append(opt('','Keep every copy'),opt('exact','Skip duplicate songs (same title and artist)'),
+    opt('versions','Also skip other versions (live, remastered, remixes)'));
+  const dupNote=el('p','note','When a song appears more than once, one copy is kept at random; the order stays fully random.');
+  dupNote.hidden=true;dupSel.onchange=()=>{dupNote.hidden=!dupSel.value};
+  const dupBox=el('div','opts');dupBox.append(dupSel,dupNote);
+
   // Target playlist
   const go=el('button',null,'Create playlist'),cancel=el('button','ghost','Cancel'),acts=el('div','actions');
   const targetName='target'+(++uid),newR=radio(targetName,'new',true,'Create a new playlist');
@@ -1015,12 +1121,16 @@ function libraryItem(server,lib){
     const on=cycleR.input.checked;cycleNote.hidden=!on;
     spacingSel.disabled=on;if(on){spacingSel.value='';spacingSel.onchange()}
     replaceR.input.disabled=on;if(on&&replaceR.input.checked){newR.input.checked=true;newR.input.onchange()}
+    saveBox.disabled=on;if(on)saveBox.checked=false;
   };
   [allR,sampleR,cycleR].forEach(r=>r.input.addEventListener('change',syncCycle));
-  const targetBox=el('div','opts');targetBox.append(newR.label,nameLabel,replaceR.label,replaceSel,replaceNote);
+  const saveLabel=el('label','choice'),saveBox=el('input');saveBox.type='checkbox';
+  saveLabel.append(saveBox,document.createTextNode('Save these settings as a preset you can refresh in one tap'));
+  const targetBox=el('div','opts');targetBox.append(newR.label,nameLabel,replaceR.label,replaceSel,replaceNote,saveLabel);
 
   form.append(el('p','section-title','Filters'),filtersBox,el('p','section-title','How many'),sizeBox,
-    el('p','section-title','Order'),spacingBox,el('p','section-title','Playlist'),targetBox);
+    el('p','section-title','Order'),spacingBox,el('p','section-title','Duplicates'),dupBox,
+    el('p','section-title','Playlist'),targetBox);
 
   const stop=el('button','ghost','Stop');stop.type='button';stop.hidden=true;
   acts.append(go,stop,cancel);
@@ -1052,7 +1162,15 @@ function libraryItem(server,lib){
       if(cycling&&!(size>=1&&size<=50000))throw new Error('A cycle batch must be between 1 and 50,000 tracks');
       body={machine_identifier:server.machine_identifier,library_key:lib.key,title:input.value,filters:treeOrNull(),
         limit,spacing:spacingSel.value||null,spacing_window:spacingSel.value?gap:3,
-        replace_playlist_key:replacing?replaceSel.value:null,cycle_size:cycling?size:null};
+        replace_playlist_key:replacing?replaceSel.value:null,cycle_size:cycling?size:null,
+        save_preset:saveBox.checked&&!cycling,description:'',dedupe:dupSel.value||null};
+      if(body.save_preset){
+        const rulesText=top?top.describe():'';
+        body.description=[rulesText||'All tracks',limit?fmt(limit)+' tracks':'',
+          spacingSel.value?spacingSel.value+' spacing '+gap:'',
+          dupSel.value==='exact'?'duplicates skipped':dupSel.value==='versions'?'duplicates and versions skipped':''
+        ].filter(Boolean).join(' · ').slice(0,300);
+      }
       if(replacing&&!confirm('Replace every track in '+replaceSel.selectedOptions[0].textContent+'? This can’t be undone.'))return;
     }catch(e){msg.className='job error';msg.textContent=e.message;return}
     form.inert=true;go.disabled=true;cancel.hidden=true;
@@ -1080,7 +1198,7 @@ async function reattachJob(){
 async function loadServers(){
   try{
     const d=await api('/api/plex/servers');
-    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[]);loadCycles();reattachJob()}
+    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[]);loadPresets();loadCycles();reattachJob()}
     else{setConnected(false);say('Sign in with your Plex account to continue.')}
   }catch(e){say('Couldn’t load your saved Plex sign-in: '+e.message,'error')}
 }

@@ -278,3 +278,53 @@ def test_cycle_cannot_be_combined_with_other_modes(plex_setup, cycle_store):
                 "machine_identifier": "abc123", "library_key": "7", "cycle_size": 100, **extra,
             })
             assert response.status_code == 422, extra
+
+
+@pytest.fixture
+def preset_store(monkeypatch, tmp_path):
+    from plexamp_true_random.presets import PresetStore
+
+    store = PresetStore(tmp_path)
+    monkeypatch.setattr(main, "_presets", store)
+    return store
+
+
+def test_presets_through_the_api(plex_setup, preset_store):
+    plex_setup.rich_tracks = [FakeTrack(str(5000 + i), genres=("11",) if i % 2 else ("12",)) for i in range(120)]
+    body = {
+        "machine_identifier": "abc123", "library_key": "7", "title": "Rock 20", "limit": 20,
+        "filters": {"match": "all", "rules": [{"field": "album.genre", "operator": "=", "values": ["11"]}]},
+        "save_preset": True, "description": "Album Genre is Rock · 20 tracks",
+    }
+    with TestClient(app) as client:
+        made = wait_for_job(client, client.post("/api/plex/playlists", json=body).json()["job_id"])
+        assert made["status"] == "done" and made["preset_id"]
+        [listed] = client.get("/api/presets").json()
+        assert listed["id"] == made["preset_id"] and listed["playlist_key"] == made["playlist_key"]
+        assert listed["description"] == "Album Genre is Rock · 20 tracks" and listed["last_track_count"] == 20
+        first = list(plex_setup.playlists[made["playlist_key"]])
+        again = wait_for_job(client, client.post(f"/api/presets/{made['preset_id']}/run").json()["job_id"])
+        assert again["status"] == "done" and again["replaced"] is True
+        assert again["playlist_key"] == made["playlist_key"]
+        assert client.delete(f"/api/presets/{made['preset_id']}").json() == {"removed": True}
+        assert client.post(f"/api/presets/{made['preset_id']}/run").status_code == 404
+        refused = client.post("/api/plex/playlists", json={**body, "limit": None, "cycle_size": 10})
+    rock = {t.key for t in plex_setup.rich_tracks if t.genres == ("11",)}
+    second = plex_setup.playlists[made["playlist_key"]]
+    assert set(second) <= rock and len(second) == 20 and second != first
+    assert refused.status_code == 422
+
+
+def test_duplicates_option_through_the_api_and_presets(plex_setup, preset_store):
+    plex_setup.rich_tracks = [FakeTrack(str(7000 + i), title=f"Song {i // 2}", artist="A") for i in range(60)]
+    body = {"machine_identifier": "abc123", "library_key": "7", "title": "Unique", "dedupe": "exact",
+            "save_preset": True}
+    with TestClient(app) as client:
+        made = wait_for_job(client, client.post("/api/plex/playlists", json=body).json()["job_id"])
+        assert made["status"] == "done" and made["track_count"] == 30 and made["duplicates_skipped"] == 30
+        [preset] = client.get("/api/presets").json()
+        assert preset["dedupe"] == "exact"
+        again = wait_for_job(client, client.post(f"/api/presets/{preset['id']}/run").json()["job_id"])
+        bad = client.post("/api/plex/playlists", json={**body, "dedupe": "fuzzy"})
+    assert again["track_count"] == 30 and again["duplicates_skipped"] == 30
+    assert bad.status_code == 422
