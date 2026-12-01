@@ -105,4 +105,4 @@ The randomization engine is independently tested and may reuse concepts from [Ec
 
 ## License
 
-To be decided before the first public release.
+[MIT](LICENSE). Not affiliated with Plex, Inc. Plex and Plexamp are trademarks of their owner.
