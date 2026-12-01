@@ -200,3 +200,90 @@ async def test_listener_starts_serves_and_stops_without_taking_ctrl_c():
     with pytest.raises(httpx.ConnectError):
         async with httpx.AsyncClient() as http:
             await http.get(f"http://127.0.0.1:{PHONE_PORT}/pair")
+
+
+# --- Tailscale ---------------------------------------------------------------------
+
+
+def test_tailscale_address_detection(monkeypatch):
+    monkeypatch.setattr(phone.socket, "getaddrinfo",
+                        lambda *a, **k: [(2, 1, 6, "", ("192.168.100.98", 0)), (2, 1, 6, "", ("100.101.7.9", 0))])
+    assert phone.detect_tailscale_ip() == "100.101.7.9"
+    monkeypatch.setattr(phone.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("192.168.100.98", 0))])
+    try:
+        found = phone.detect_tailscale_ip()
+    except phone.PhoneAccessError as exc:
+        assert "Tailscale isn't running" in str(exc)
+    else:  # only possible if this machine really runs Tailscale
+        assert phone.ipaddress.ip_address(found) in phone.TAILSCALE_NETWORK
+
+
+@pytest.mark.asyncio
+async def test_tailscale_needs_phone_access_and_reports_missing_tailscale(monkeypatch):
+    store = MemoryStore()
+    phone_access = access(store)
+    with pytest.raises(phone.PhoneAccessError, match="Turn on phone access first"):
+        await phone_access.set_tailscale(main.app, True)
+
+    def missing():
+        raise phone.PhoneAccessError("Tailscale isn't running on this PC.")
+
+    monkeypatch.setattr(phone, "detect_tailscale_ip", missing)
+    await phone_access.enable(main.app, host="127.0.0.1")
+    try:
+        with pytest.raises(phone.PhoneAccessError):
+            await phone_access.set_tailscale(main.app, True)
+        state = phone_access.public()
+        assert state["tailscale"] == {"enabled": False, "running": False, "url": None,
+                                      "error": "Tailscale isn't running on this PC."}
+        assert phone_access.running  # the home-network listener is unaffected
+    finally:
+        await phone_access.disable()
+
+
+@pytest.mark.asyncio
+async def test_tailscale_listener_runs_beside_the_home_listener_and_is_remembered():
+    store = MemoryStore()
+    phone_access = access(store)
+    await phone_access.enable(main.app, host="127.0.0.1")
+    try:
+        try:
+            await phone_access.set_tailscale(main.app, True, host="127.0.0.2")
+        except phone.PhoneAccessError:
+            pytest.skip("this OS cannot bind 127.0.0.2")
+        assert phone_access.tailscale_running and phone_access.running
+        assert phone_access.host_allowed(f"127.0.0.2:{PHONE_PORT}")
+        assert phone_access.host_allowed(f"127.0.0.1:{PHONE_PORT}")
+        assert phone_access.public()["tailscale"]["url"] == f"http://127.0.0.2:{PHONE_PORT}/"
+        previous = main._phone
+        main._phone = phone_access
+        try:
+            async with httpx.AsyncClient() as http:
+                assert (await http.get(f"http://127.0.0.2:{PHONE_PORT}/pair")).status_code == 200
+        finally:
+            main._phone = previous
+        assert json.loads(store.secrets["phone-access"])["tailscale"] is True
+
+        await phone_access.set_tailscale(main.app, False)
+        assert not phone_access.tailscale_running and phone_access.running
+        assert not phone_access.host_allowed(f"127.0.0.2:{PHONE_PORT}")
+    finally:
+        await phone_access.disable()
+
+    # A fresh app with Tailscale remembered brings both listeners back.
+    store_data = json.loads(store.secrets["phone-access"])
+    store_data.update(enabled=True, tailscale=True)
+    store.secrets["phone-access"] = json.dumps(store_data)
+    restarted = access(store)
+    restarted.load()
+    await restarted.start(main.app, host="127.0.0.1", tailscale_host="127.0.0.2")
+    try:
+        assert restarted.running and restarted.tailscale_running
+    finally:
+        await restarted.stop()
+
+
+def test_tailscale_endpoint_reports_errors(phone_app, monkeypatch):
+    with TestClient(main.app) as client:
+        response = client.post("/api/phone/tailscale", json={"enabled": True})
+    assert response.status_code == 503 and "Turn on phone access first" in response.json()["detail"]

@@ -453,6 +453,19 @@ async def phone_disable() -> dict[str, Any]:
     return _phone_state()
 
 
+class TailscaleRequest(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/phone/tailscale")
+async def phone_tailscale(body: TailscaleRequest) -> dict[str, Any]:
+    try:
+        await _phone.set_tailscale(app, body.enabled)
+    except RuntimeError as exc:  # includes PhoneAccessError
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return _phone_state()
+
+
 @app.post("/api/phone/code")
 def phone_new_code() -> dict[str, Any]:
     if not _phone.running:
@@ -566,8 +579,11 @@ document.documentElement.dataset.themeChoice=(t==='light'||t==='dark')?t:'auto'}
   <p class="panel-desc">Create playlists from your phone’s browser while it’s on the same Wi-Fi as this PC. Off until you switch it on.</p>
   <p id="phone-status" class="status" data-tone="idle" aria-live="polite">Checking…</p>
   <div class="actions"><button id="phone-toggle" class="secondary">Turn on phone access</button></div>
+  <label id="ts-row" class="ts-row" hidden><input type="checkbox" id="ts-toggle"> <span>Also allow over <strong>Tailscale</strong>, from anywhere</span></label>
+  <p id="ts-status" class="note" hidden></p>
   <div id="phone-pairing" class="pinbox" hidden>
     <p>On your phone, open</p><code id="phone-url" class="pin phone-url"></code>
+    <div id="ts-url-box" hidden><p>or, from anywhere with Tailscale</p><code id="ts-url" class="pin phone-url"></code></div>
     <p>then enter this pairing code</p><code id="phone-code" class="pin"></code>
     <p id="phone-code-note" class="note"></p>
     <button id="phone-newcode" class="ghost small" type="button">New code</button>
@@ -954,6 +970,12 @@ function renderPhone(s){
       ?'Valid for '+Math.max(1,Math.round(s.code_expires_in/60))+' more minutes. One code pairs one phone.'
       :'No active code. Make a new one to pair another phone.';
   }
+  const ts=s.tailscale||{},tsRow=$('#ts-row'),tsStatus=$('#ts-status');
+  tsRow.hidden=!s.running;$('#ts-toggle').checked=!!ts.enabled;
+  tsStatus.hidden=!s.running||(!ts.enabled&&!ts.error);
+  tsStatus.className=ts.error?'note error':'note';
+  tsStatus.textContent=ts.error||(ts.running?'Tailscale is on. Your phone needs Tailscale too, signed in to the same account, and pairs once for this address.':'');
+  $('#ts-url-box').hidden=!ts.running;if(ts.running)$('#ts-url').textContent=ts.url;
   const list=$('#phone-devices');list.replaceChildren();
   s.devices.forEach(d=>{
     const li=el('li'),remove=el('button','ghost small','Remove');remove.type='button';
@@ -970,6 +992,12 @@ $('#phone-toggle').onclick=async()=>{
   try{renderPhone(await api('/api/phone/'+(on?'disable':'enable'),{method:'POST'}))}
   catch(e){const st=$('#phone-status');st.textContent=e.message;st.dataset.tone='error'}
   finally{btn.disabled=false}
+};
+$('#ts-toggle').onchange=async e=>{
+  const box=e.target;box.disabled=true;
+  try{renderPhone(await api('/api/phone/tailscale',{method:'POST',body:JSON.stringify({enabled:box.checked})}))}
+  catch(err){box.checked=!box.checked;const st=$('#ts-status');st.hidden=false;st.className='note error';st.textContent=err.message}
+  finally{box.disabled=false}
 };
 $('#phone-newcode').onclick=async()=>{try{renderPhone(await api('/api/phone/code',{method:'POST'}))}catch(e){alert(e.message)}};
 
