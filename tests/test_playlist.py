@@ -111,7 +111,7 @@ async def test_end_to_end_playlist_matches_the_shuffle_exactly():
     assert result.track_count == 1_050
     assert expected != keys
     assert server.count("POST", "/playlists") == 1
-    assert server.count("PUT", "/playlists") == 5  # 1,050 keys in batches of 200
+    assert server.count("PUT", "/playlists/9000/items") == 5  # 1,050 keys in batches of 200
     assert seen[0].stage == "loading"
     assert seen[-1] == Progress("verifying", 1_050, 1_050)
     created = [p.done for p in seen if p.stage == "creating"]
@@ -126,7 +126,7 @@ async def test_single_track_library():
             plex, machine_identifier="abc123", library_key="7", title="One"
         )
     assert server.playlists[result.playlist_key] == ["5"]
-    assert server.count("PUT", "/playlists") == 0
+    assert server.count("PUT", "/playlists/9000/items") == 0
 
 
 @pytest.mark.asyncio
@@ -185,3 +185,125 @@ def test_batches_and_mismatch_descriptions():
     assert describe_mismatch(["1", "2"], ["1", "2"]) is None
     assert describe_mismatch(["1", "2"], ["2", "1"]) == "position 1 holds track 2, expected 1"
     assert describe_mismatch(["1", "2"], ["1"]) == "playlist has 1 tracks, expected 2"
+
+
+# --- options: filters, size, spacing, replace ------------------------------
+
+from fake_plex import FakeTrack
+
+from plexamp_true_random.playlist import (
+    APP_MARKER,
+    PlaylistOptions,
+    ReplaceRefusedError,
+    Spacing,
+)
+from plexamp_true_random.spacing import count_violations
+
+
+@pytest.mark.asyncio
+async def test_limit_keeps_a_random_sample_of_n():
+    server = FakePlexServer(tracks=library(500))
+    async with client_for(server) as plex:
+        result = await create_shuffled_playlist(
+            plex, machine_identifier="abc123", library_key="7", title="Sample",
+            options=PlaylistOptions(limit=40), randbelow=random.Random(5).randrange,
+        )
+    stored = server.playlists[result.playlist_key]
+    assert result.track_count == 40
+    assert stored == fisher_yates([k for k, _ in server.tracks], random.Random(5).randrange)[:40]
+
+
+@pytest.mark.asyncio
+async def test_limit_larger_than_library_uses_everything():
+    server = FakePlexServer(tracks=library(30))
+    async with client_for(server) as plex:
+        result = await create_shuffled_playlist(
+            plex, machine_identifier="abc123", library_key="7", title="All",
+            options=PlaylistOptions(limit=1000),
+        )
+    assert result.track_count == 30
+
+
+@pytest.mark.asyncio
+async def test_filters_are_applied_before_shuffling():
+    tracks = [FakeTrack(str(100 + i), genres=("11",) if i % 3 == 0 else ("12",)) for i in range(90)]
+    server = FakePlexServer(rich_tracks=tracks)
+    async with client_for(server) as plex:
+        result = await create_shuffled_playlist(
+            plex, machine_identifier="abc123", library_key="7", title="Rock",
+            options=PlaylistOptions(filters=[("push", "1"), ("album.genre", "11"), ("pop", "1")]),
+        )
+    stored = server.playlists[result.playlist_key]
+    assert sorted(stored) == sorted(t.key for t in tracks if t.genres == ("11",))
+
+
+@pytest.mark.asyncio
+async def test_no_matching_tracks_creates_nothing():
+    server = FakePlexServer(rich_tracks=[FakeTrack("1", genres=("12",))])
+    async with client_for(server) as plex:
+        with pytest.raises(EmptyLibraryError, match="No tracks match"):
+            await create_shuffled_playlist(
+                plex, machine_identifier="abc123", library_key="7", title="x",
+                options=PlaylistOptions(filters=[("push", "1"), ("album.genre", "11"), ("pop", "1")]),
+            )
+    assert server.count("POST", "/playlists") == 0
+
+
+@pytest.mark.asyncio
+async def test_artist_spacing_is_applied_and_verified():
+    tracks = [FakeTrack(str(1000 + i), artist=f"Artist {i % 12}") for i in range(600)]
+    server = FakePlexServer(rich_tracks=tracks)
+    async with client_for(server) as plex:
+        result = await create_shuffled_playlist(
+            plex, machine_identifier="abc123", library_key="7", title="Spaced",
+            options=PlaylistOptions(spacing=Spacing(by="artist", window=4)),
+        )
+    artist_of = {t.key: t.artist for t in tracks}
+    stored = server.playlists[result.playlist_key]
+    assert sorted(stored) == sorted(artist_of)
+    assert count_violations(stored, artist_of.get, 4) <= 4
+
+
+@pytest.mark.asyncio
+async def test_new_playlists_are_marked_and_can_be_replaced_in_place():
+    server = FakePlexServer(tracks=library(120))
+    async with client_for(server) as plex:
+        first = await create_shuffled_playlist(
+            plex, machine_identifier="abc123", library_key="7", title="Daily"
+        )
+        assert server.playlist_meta[first.playlist_key]["summary"] == APP_MARKER
+        before = list(server.playlists[first.playlist_key])
+        second = await create_shuffled_playlist(
+            plex, machine_identifier="abc123", library_key="7", title="ignored",
+            options=PlaylistOptions(replace_playlist_key=first.playlist_key, limit=50),
+        )
+    assert second.playlist_key == first.playlist_key
+    assert len(server.playlists) == 1
+    assert len(server.playlists[first.playlist_key]) == 50
+    assert server.playlists[first.playlist_key] != before[:50]
+    assert server.count("DELETE", f"/playlists/{first.playlist_key}/items") == 1
+
+
+@pytest.mark.parametrize(
+    ("meta", "message"),
+    [
+        ({"summary": "My own mix"}, "made by this app"),
+        ({"summary": APP_MARKER, "smart": "1"}, "Smart playlists"),
+        (None, "no longer exists"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_replace_refuses_playlists_it_did_not_make(meta, message):
+    server = FakePlexServer(tracks=library(10))
+    if meta is not None:
+        server.playlists["555"] = ["1", "2"]
+        server.playlist_meta["555"] = meta
+    async with client_for(server) as plex:
+        with pytest.raises(ReplaceRefusedError, match=message):
+            await create_shuffled_playlist(
+                plex, machine_identifier="abc123", library_key="7", title="x",
+                options=PlaylistOptions(replace_playlist_key="555"),
+            )
+    assert server.count("DELETE", "/playlists") == 0
+    if meta is not None:
+        assert server.playlists["555"] == ["1", "2"]

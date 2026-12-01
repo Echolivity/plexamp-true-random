@@ -17,6 +17,16 @@ Use the server's local address when the app runs on the same network. HTTPS is p
 
 Playlist items are referenced as `server://{machineIdentifier}/com.plexapp.plugins.library/library/metadata/{key1},{key2},…`. Keys travel in the URL, so they are sent in batches of 200 (about 1.5 KB of keys per request). Rating keys and the machine identifier are validated before they are placed in a URI.
 
+## Filters, sample size, spacing and replacing
+
+**Filters** are built on the page from the fields and operators the server reports in the `Meta` block of `GET /library/sections/{key}/all?includeMeta=1&includeAdvanced=1&X-Plex-Container-Size=0`. Tag fields (genres, moods, styles and so on) take their values from each field's `Filter` key, for example `/library/sections/{key}/genre?type=9`. A rule tree compiles to Plex's advanced filter parameters, in this exact order: `push=1`, the rules joined by `and=1` or `or=1`, then `pop=1`. Each rule is sent as `<field><operator without its final "=">=<values>`, for example `album.year%3E%3E=1990` for "Album Year is greater than 1990". These parameters are encoded by hand because httpx groups repeated keys, which would reorder the `push`/`pop` markers. The same parameters are added to `GET /library/sections/{key}/all?type=10` when listing or counting tracks.
+
+**Sample size** keeps the first N tracks of the Fisher–Yates shuffle, which is a uniform random sample.
+
+**Spacing** (optional) reorders the sample so the same artist (the track artist, falling back to the album artist) or the same album doesn't repeat within the chosen number of tracks. Tracks are only ever moved later. If the rule can't be met near the end, the remaining tracks are placed anyway. With spacing on, the order is no longer perfectly random.
+
+**Replacing** works only on ordinary playlists whose summary starts with `Made by Plexamp True Random.`, which the app writes with `PUT /playlists/{key}?summary.value=…` when it creates a playlist. Replacing clears the items with `DELETE /playlists/{key}/items`, adds the new batches, and runs the same order check. The playlist keeps its ID, name, pins and downloads.
+
 ## Shuffled playlist creation
 
 `playlist.create_shuffled_playlist` loads every track in the library, shuffles the list with Fisher–Yates (`randomizer.py`), creates the playlist in batches, then reads it back and compares it position by position with the intended order. If Plex stored anything different, the job fails and reports the playlist's key; the app never deletes playlists automatically.

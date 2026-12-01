@@ -10,9 +10,11 @@ import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Self
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import httpx
+
+from .filters import FilterSchema, parse_filter_schema
 
 
 class PlexError(RuntimeError):
@@ -50,6 +52,8 @@ class PlexTrack:
     track_number: int | None
     disc_number: int | None
     guid: str | None
+    track_artist: str | None = None
+    album_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +61,8 @@ class PlexPlaylist:
     rating_key: str
     title: str
     leaf_count: int | None
+    summary: str = ""
+    smart: bool = False
 
 
 _RATING_KEY = re.compile(r"[0-9]+")
@@ -135,12 +141,26 @@ class PlexClient:
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    async def _get(self, path: str, *, params: dict[str, str | int] | None = None) -> httpx.Response:
+    async def _get(
+        self,
+        path: str,
+        *,
+        params: dict[str, str | int] | Sequence[tuple[str, str | int]] | None = None,
+    ) -> httpx.Response:
         return await self._request("GET", path, params=params)
 
     async def _request(
-        self, method: str, path: str, *, params: dict[str, str | int] | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str | int] | Sequence[tuple[str, str | int]] | None = None,
     ) -> httpx.Response:
+        if params is not None and not isinstance(params, dict):
+            # httpx groups repeated keys together, which would reorder Plex's
+            # push/and/or/pop filter markers. Encode the query in exact order.
+            path = f"{path}?{urlencode([(k, str(v)) for k, v in params])}"
+            params = None
         try:
             response = await self._http.request(method, path, params=params)
         except httpx.HTTPError as exc:
@@ -173,6 +193,67 @@ class PlexClient:
                 libraries.append(PlexLibrary(key=key, title=title, library_type=library_type))
         return libraries
 
+    async def count_tracks(self, library_key: str, filters: Sequence[tuple[str, str]] = ()) -> int:
+        """Return how many tracks match ``filters`` without listing them."""
+        _require_rating_key(library_key, "library_key")
+        response = await self._get(
+            f"/library/sections/{library_key}/all",
+            params=[
+                ("type", 10),
+                *filters,
+                ("X-Plex-Container-Start", 0),
+                ("X-Plex-Container-Size", 0),
+            ],
+        )
+        root = _xml_root(response)
+        total = _optional_int(root.attrib.get("totalSize"))
+        if total is None:
+            raise PlexProtocolError("Plex did not report a track count")
+        return total
+
+    async def filter_schema(self, library_key: str) -> FilterSchema:
+        """Return the track filter fields and operators this server supports."""
+        _require_rating_key(library_key, "library_key")
+        response = await self._get(
+            f"/library/sections/{library_key}/all",
+            params={
+                "includeMeta": 1,
+                "includeAdvanced": 1,
+                "X-Plex-Container-Start": 0,
+                "X-Plex-Container-Size": 0,
+            },
+        )
+        return parse_filter_schema(_xml_root(response))
+
+    async def filter_choices(self, choices_path: str) -> list[tuple[str, str]]:
+        """Return ``(key, title)`` pairs for a tag filter field's possible values."""
+        if not choices_path.startswith("/library/sections/"):
+            raise ValueError("Filter choices must come from a library section")
+        root = _xml_root(await self._get(choices_path))
+        return [
+            (node.attrib["key"], node.attrib.get("title", node.attrib["key"]))
+            for node in root.findall("Directory")
+            if node.attrib.get("key")
+        ]
+
+    async def list_audio_playlists(self) -> list[PlexPlaylist]:
+        """Return the server's audio playlists."""
+        root = _xml_root(await self._get("/playlists", params={"playlistType": "audio"}))
+        return [_playlist_from_node(node) for node in root.findall("Playlist")]
+
+    async def clear_playlist(self, playlist_key: str) -> None:
+        """Remove every item from a playlist, keeping the playlist itself."""
+        _require_rating_key(playlist_key, "playlist_key")
+        await self._request("DELETE", f"/playlists/{playlist_key}/items")
+
+    async def set_playlist_summary(self, playlist_key: str, summary: str) -> None:
+        _require_rating_key(playlist_key, "playlist_key")
+        await self._request(
+            "PUT",
+            f"/playlists/{playlist_key}",
+            params={"summary.value": summary, "summary.locked": 1},
+        )
+
     async def create_playlist(
         self, title: str, machine_identifier: str, rating_keys: Sequence[str]
     ) -> PlexPlaylist:
@@ -197,11 +278,7 @@ class PlexClient:
         node = _xml_root(response).find("Playlist")
         if node is None or not node.attrib.get("ratingKey"):
             raise PlexProtocolError("Plex did not return the created playlist")
-        return PlexPlaylist(
-            rating_key=node.attrib["ratingKey"],
-            title=node.attrib.get("title", title),
-            leaf_count=_optional_int(node.attrib.get("leafCount")),
-        )
+        return _playlist_from_node(node, default_title=title)
 
     async def add_to_playlist(
         self, playlist_key: str, machine_identifier: str, rating_keys: Sequence[str]
@@ -238,8 +315,13 @@ class PlexClient:
             if not nodes or len(nodes) < self.page_size or (total is not None and start >= total):
                 break
 
-    async def iter_tracks(self, library_key: str) -> AsyncIterator[PlexTrack]:
-        """Yield tracks in server order, fetching one bounded page at a time."""
+    async def iter_tracks(
+        self, library_key: str, filters: Sequence[tuple[str, str]] = ()
+    ) -> AsyncIterator[PlexTrack]:
+        """Yield tracks in server order, fetching one bounded page at a time.
+
+        ``filters`` are compiled Plex filter parameters (see ``filters.py``).
+        """
         if not library_key.isdigit():
             raise ValueError("library_key must be a numeric Plex section key")
 
@@ -248,11 +330,12 @@ class PlexClient:
         while True:
             response = await self._get(
                 f"/library/sections/{library_key}/all",
-                params={
-                    "type": 10,
-                    "X-Plex-Container-Start": start,
-                    "X-Plex-Container-Size": self.page_size,
-                },
+                params=[
+                    ("type", 10),
+                    *filters,
+                    ("X-Plex-Container-Start", start),
+                    ("X-Plex-Container-Size", self.page_size),
+                ],
             )
             root = _xml_root(response)
             try:
@@ -279,11 +362,23 @@ class PlexClient:
                     track_number=_optional_int(node.attrib.get("index")),
                     disc_number=_optional_int(node.attrib.get("parentIndex")),
                     guid=node.attrib.get("guid"),
+                    track_artist=node.attrib.get("originalTitle"),
+                    album_key=node.attrib.get("parentRatingKey"),
                 )
 
             start += len(nodes)
             if start >= reported_total or len(nodes) < self.page_size:
                 break
+
+
+def _playlist_from_node(node: ET.Element, default_title: str = "") -> PlexPlaylist:
+    return PlexPlaylist(
+        rating_key=node.attrib.get("ratingKey", ""),
+        title=node.attrib.get("title", default_title),
+        leaf_count=_optional_int(node.attrib.get("leafCount")),
+        summary=node.attrib.get("summary", ""),
+        smart=node.attrib.get("smart") == "1",
+    )
 
 
 def _require_rating_key(value: str, name: str) -> None:
