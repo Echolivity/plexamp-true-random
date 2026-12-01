@@ -11,6 +11,8 @@ Early development. The current milestone includes:
 - Windows Credential Manager integration for persistent secrets.
 - A local browser UI to authorize Plex and test remote server connections.
 - Music-library section discovery after a server connection is verified.
+- Unbiased Fisher–Yates shuffling of every track in a library, using cryptographically secure randomness.
+- Creation of an ordinary Plex playlist in that shuffled order, with a read-back check that Plex stored the exact order. Tested against a simulated server only so far.
 
 This is a companion application, not a Plexamp modification or a replacement for Plex Media Server.
 
