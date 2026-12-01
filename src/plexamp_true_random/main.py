@@ -133,7 +133,7 @@ async def list_plex_libraries(machine_identifier: str) -> dict[str, Any]:
                     "connection": connection.uri,
                     "libraries": [asdict(library) for library in libraries],
                 }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure means "try the next connection"
             last_error = exc
     reason = type(last_error).__name__ if last_error else "identity mismatch"
     raise HTTPException(status_code=502, detail=f"No advertised server connection succeeded ({reason})")
