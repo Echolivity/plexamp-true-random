@@ -237,6 +237,7 @@ class _PlaylistJob:
     cycle_number: int | None = None
     skipped: int = 0
     preset_id: str | None = None
+    duplicates_skipped: int = 0
     task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
@@ -259,6 +260,7 @@ class PlaylistRequest(BaseModel):
     replace_playlist_key: str | None = Field(default=None, pattern=r"^[0-9]+$", max_length=20)
     cycle_size: int | None = Field(default=None, ge=1, le=MAX_CYCLE_SIZE)
     save_preset: bool = False
+    dedupe: Literal["exact", "versions"] | None = None
     description: str = Field(default="", max_length=300)
 
 
@@ -392,7 +394,8 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
             result = await start_cycle(
                 client, _cycles, machine_identifier=mid, library_key=request.library_key,
                 title=title, chunk_size=request.cycle_size, filters=filters,
-                filters_tree=request.filters if filtered else None, on_progress=progress,
+                filters_tree=request.filters if filtered else None, dedupe=request.dedupe,
+                on_progress=progress,
             )
             _record_cycle(job, result)
             return
@@ -401,6 +404,7 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
             limit=request.limit,
             spacing=Spacing(request.spacing, request.spacing_window) if request.spacing else None,
             replace_playlist_key=request.replace_playlist_key,
+            dedupe=request.dedupe,
         )
         made = await create_shuffled_playlist(
             client, machine_identifier=mid, library_key=request.library_key,
@@ -408,12 +412,13 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
         )
         job.playlist_key, job.track_count = made.playlist_key, made.track_count
         job.title, job.replaced = made.title, bool(request.replace_playlist_key)
+        job.duplicates_skipped = made.duplicates_skipped
         if request.save_preset:
             preset = new_preset(
                 title=made.title, machine_identifier=mid, library_key=request.library_key,
                 filters=request.filters if filtered else None, limit=request.limit,
                 spacing=request.spacing, spacing_window=request.spacing_window,
-                description=request.description.strip(),
+                dedupe=request.dedupe, description=request.description.strip(),
             )
             job.preset_id = record_run(_presets, preset, made).id
 
@@ -456,6 +461,7 @@ async def refresh_preset(preset_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$"
         saved, made = await run_preset(client, _presets, preset_id, filters=filters, on_progress=progress)
         job.playlist_key, job.track_count, job.title = made.playlist_key, made.track_count, made.title
         job.replaced = saved.playlist_key == preset.playlist_key
+        job.duplicates_skipped = made.duplicates_skipped
 
     _start_job(job, server, token, refresh, filtered=bool(preset.filters))
     return job.public()
@@ -848,7 +854,8 @@ async function watchJob(id,bar,msg){
         loadCycles(j.cycle_id,msg.textContent);  // the list redraws, so pass the message on
       }else{
         msg.textContent=(j.replaced?'Replaced the tracks in “':'Created “')+j.title+'” with '+fmt(j.track_count)+
-          ' tracks in verified random order. Find it under Playlists in Plexamp.';
+          ' tracks in verified random order.'+(j.duplicates_skipped?' Skipped '+fmt(j.duplicates_skipped)+' duplicate copies.':'')+
+          ' Find it under Playlists in Plexamp.';
         if(j.preset_id)loadPresets(j.preset_id,msg.textContent);
       }
       return true;
@@ -1085,6 +1092,14 @@ function libraryItem(server,lib){
   spacingSel.onchange=()=>{windowLabel.hidden=spacingNote.hidden=!spacingSel.value};
   const spacingBox=el('div','opts');spacingBox.append(spacingSel,windowLabel,spacingNote);
 
+  // Duplicates
+  const dupSel=el('select');dupSel.setAttribute('aria-label','Duplicates');
+  dupSel.append(opt('','Keep every copy'),opt('exact','Skip duplicate songs (same title and artist)'),
+    opt('versions','Also skip other versions (live, remastered, remixes)'));
+  const dupNote=el('p','note','When a song appears more than once, one copy is kept at random; the order stays fully random.');
+  dupNote.hidden=true;dupSel.onchange=()=>{dupNote.hidden=!dupSel.value};
+  const dupBox=el('div','opts');dupBox.append(dupSel,dupNote);
+
   // Target playlist
   const go=el('button',null,'Create playlist'),cancel=el('button','ghost','Cancel'),acts=el('div','actions');
   const targetName='target'+(++uid),newR=radio(targetName,'new',true,'Create a new playlist');
@@ -1114,7 +1129,8 @@ function libraryItem(server,lib){
   const targetBox=el('div','opts');targetBox.append(newR.label,nameLabel,replaceR.label,replaceSel,replaceNote,saveLabel);
 
   form.append(el('p','section-title','Filters'),filtersBox,el('p','section-title','How many'),sizeBox,
-    el('p','section-title','Order'),spacingBox,el('p','section-title','Playlist'),targetBox);
+    el('p','section-title','Order'),spacingBox,el('p','section-title','Duplicates'),dupBox,
+    el('p','section-title','Playlist'),targetBox);
 
   const stop=el('button','ghost','Stop');stop.type='button';stop.hidden=true;
   acts.append(go,stop,cancel);
@@ -1147,11 +1163,13 @@ function libraryItem(server,lib){
       body={machine_identifier:server.machine_identifier,library_key:lib.key,title:input.value,filters:treeOrNull(),
         limit,spacing:spacingSel.value||null,spacing_window:spacingSel.value?gap:3,
         replace_playlist_key:replacing?replaceSel.value:null,cycle_size:cycling?size:null,
-        save_preset:saveBox.checked&&!cycling,description:''};
+        save_preset:saveBox.checked&&!cycling,description:'',dedupe:dupSel.value||null};
       if(body.save_preset){
         const rulesText=top?top.describe():'';
-        body.description=[rulesText||'All tracks',limit?fmt(limit)+' tracks':'all matching tracks',
-          spacingSel.value?spacingSel.value+' spacing '+gap:''].filter(Boolean).join(' · ').slice(0,300);
+        body.description=[rulesText||'All tracks',limit?fmt(limit)+' tracks':'',
+          spacingSel.value?spacingSel.value+' spacing '+gap:'',
+          dupSel.value==='exact'?'duplicates skipped':dupSel.value==='versions'?'duplicates and versions skipped':''
+        ].filter(Boolean).join(' · ').slice(0,300);
       }
       if(replacing&&!confirm('Replace every track in '+replaceSel.selectedOptions[0].textContent+'? This can’t be undone.'))return;
     }catch(e){msg.className='job error';msg.textContent=e.message;return}

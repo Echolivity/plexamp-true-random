@@ -313,3 +313,18 @@ def test_presets_through_the_api(plex_setup, preset_store):
     second = plex_setup.playlists[made["playlist_key"]]
     assert set(second) <= rock and len(second) == 20 and second != first
     assert refused.status_code == 422
+
+
+def test_duplicates_option_through_the_api_and_presets(plex_setup, preset_store):
+    plex_setup.rich_tracks = [FakeTrack(str(7000 + i), title=f"Song {i // 2}", artist="A") for i in range(60)]
+    body = {"machine_identifier": "abc123", "library_key": "7", "title": "Unique", "dedupe": "exact",
+            "save_preset": True}
+    with TestClient(app) as client:
+        made = wait_for_job(client, client.post("/api/plex/playlists", json=body).json()["job_id"])
+        assert made["status"] == "done" and made["track_count"] == 30 and made["duplicates_skipped"] == 30
+        [preset] = client.get("/api/presets").json()
+        assert preset["dedupe"] == "exact"
+        again = wait_for_job(client, client.post(f"/api/presets/{preset['id']}/run").json()["job_id"])
+        bad = client.post("/api/plex/playlists", json={**body, "dedupe": "fuzzy"})
+    assert again["track_count"] == 30 and again["duplicates_skipped"] == 30
+    assert bad.status_code == 422

@@ -31,6 +31,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .dedupe import DedupeMode, drop_duplicates
 from .playlist import (
     PlaylistClient,
     Progress,
@@ -60,6 +61,7 @@ class Cycle:
     title: str
     chunk_size: int
     filters: dict[str, Any] | None = None
+    dedupe: DedupeMode | None = None
     playlist_key: str | None = None
     order: list[str] = field(default_factory=list)
     position: int = 0
@@ -83,6 +85,7 @@ class Cycle:
             "total": len(self.order),
             "number": self.number,
             "filtered": bool(self.filters and self.filters.get("rules")),
+            "dedupe": self.dedupe,
             "updated_at": self.updated_at,
         }
 
@@ -119,10 +122,14 @@ async def _shuffled_order(
     filters: Sequence[tuple[str, str]],
     randbelow: RandBelow | None,
     report: ProgressCallback,
+    dedupe: DedupeMode | None = None,
 ) -> list[str]:
     tracks = await load_tracks(client, library_key, filters, report)
     report(Progress("shuffling", 0, len(tracks)))
-    return [t.rating_key for t in shuffle_tracks(tracks, randbelow=randbelow)]
+    shuffled = shuffle_tracks(tracks, randbelow=randbelow)
+    if dedupe:
+        shuffled, _ = drop_duplicates(shuffled, dedupe)
+    return [t.rating_key for t in shuffled]
 
 
 async def _next_batch(
@@ -193,6 +200,7 @@ async def start_cycle(
     chunk_size: int,
     filters: Sequence[tuple[str, str]] = (),
     filters_tree: dict[str, Any] | None = None,
+    dedupe: DedupeMode | None = None,
     randbelow: RandBelow | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> CycleResult:
@@ -200,7 +208,7 @@ async def start_cycle(
     if not 1 <= chunk_size <= MAX_CYCLE_SIZE:
         raise ValueError(f"A cycle batch must be between 1 and {MAX_CYCLE_SIZE:,} tracks")
     report = on_progress or (lambda _: None)
-    order = await _shuffled_order(client, library_key, filters, randbelow, report)
+    order = await _shuffled_order(client, library_key, filters, randbelow, report, dedupe)
     cycle = Cycle(
         id=new_id(),
         machine_identifier=machine_identifier,
@@ -208,12 +216,13 @@ async def start_cycle(
         title=title,
         chunk_size=chunk_size,
         filters=filters_tree,
+        dedupe=dedupe,
         order=order,
     )
     store.save(cycle)  # the order survives even if writing the first batch fails
 
     async def reshuffle() -> list[str]:
-        return await _shuffled_order(client, library_key, filters, randbelow, report)
+        return await _shuffled_order(client, library_key, filters, randbelow, report, dedupe)
 
     return await _write_next(client, store, cycle, reshuffle, report)
 
@@ -232,7 +241,9 @@ async def advance_cycle(
     cycle = store.load(cycle_id)
 
     async def reshuffle() -> list[str]:
-        return await _shuffled_order(client, cycle.library_key, await filters(), randbelow, report)
+        return await _shuffled_order(
+            client, cycle.library_key, await filters(), randbelow, report, cycle.dedupe
+        )
 
     if cycle.finished:
         cycle.order, cycle.position, cycle.number = await reshuffle(), 0, cycle.number + 1

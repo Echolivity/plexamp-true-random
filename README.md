@@ -8,7 +8,7 @@ A Windows-first companion application for creating genuinely randomized, ordered
 
 ## Status
 
-Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (150 tests) running against a simulated Plex server.
+Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (166 tests) running against a simulated Plex server.
 
 **Verified on a real Plex server**
 - Plex sign-in, server discovery and library listing.
@@ -26,6 +26,7 @@ Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Me
 - Stopping a running job.
 - Rolling cycles.
 - Presets.
+- Skipping duplicate songs.
 
 **Not yet tested**
 - The double-click Windows launcher.
@@ -48,6 +49,12 @@ This is a companion application, not a Plexamp modification or a replacement for
 6. Play it in Plexamp.
 
 A running job can be stopped at any time. Tracks already written stay in Plex; nothing is deleted.
+
+## Skipping duplicate songs
+
+*Tested in simulation only.*
+
+Under **Duplicates**, choose **Skip duplicate songs** to keep one copy of each song with the same title and artist. Matching ignores case, accents, punctuation and "&" versus "and", so *Roots Rock Reggae* and *Roots, Rock, Reggae* count as one song. **Also skip other versions** goes further: it ignores bracketed notes and dash suffixes in titles (live, remastered, remix) and featured artists. The copy that's kept is the first one in the shuffled order, so each copy is equally likely to be kept and the order stays fully random. Tracks with no title are never merged. Presets and rolling cycles remember this setting.
 
 ## Presets
 

@@ -10,9 +10,10 @@ through the ``PlexClient`` methods it is given.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Hashable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
+from .dedupe import DedupeMode, drop_duplicates
 from .plex.client import PlexError, PlexPlaylist, PlexTrack
 from .randomizer import RandBelow, shuffle_tracks
 from .spacing import space_out
@@ -65,6 +66,7 @@ class PlaylistOptions:
     limit: int | None = None
     spacing: Spacing | None = None
     replace_playlist_key: str | None = None
+    dedupe: DedupeMode | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +84,7 @@ class ShuffledPlaylist:
     playlist_key: str
     title: str
     track_count: int
+    duplicates_skipped: int = 0
 
 
 class EmptyLibraryError(ValueError):
@@ -237,6 +240,10 @@ async def create_shuffled_playlist(
     report(Progress("shuffling", 0, len(tracks)))
     shuffled = shuffle_tracks(tracks, randbelow=randbelow)
     del tracks
+    duplicates = 0
+    if options.dedupe:
+        # Keep each song's first copy in the shuffle: every copy is equally likely to be kept.
+        shuffled, duplicates = drop_duplicates(shuffled, options.dedupe)
     if options.limit is not None:
         del shuffled[options.limit :]  # the first N of a uniform shuffle is a uniform sample
     if options.spacing is not None:
@@ -244,7 +251,7 @@ async def create_shuffled_playlist(
         shuffled = space_out(shuffled, lambda t: spacing_key(t, by), options.spacing.window)
     order = [track.rating_key for track in shuffled]
     del shuffled
-    return await write_and_verify(
+    written = await write_and_verify(
         client,
         machine_identifier=machine_identifier,
         order=order,
@@ -253,3 +260,4 @@ async def create_shuffled_playlist(
         batch_size=batch_size,
         report=report,
     )
+    return replace(written, duplicates_skipped=duplicates)

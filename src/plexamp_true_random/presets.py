@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from .dedupe import DedupeMode
 from .playlist import (
     PlaylistClient,
     PlaylistOptions,
@@ -46,6 +47,7 @@ class Preset:
     limit: int | None = None
     spacing: Literal["artist", "album"] | None = None
     spacing_window: int = 3
+    dedupe: DedupeMode | None = None
     description: str = ""
     playlist_key: str | None = None
     last_run_at: str | None = None
@@ -58,6 +60,7 @@ class Preset:
             limit=self.limit,
             spacing=Spacing(self.spacing, self.spacing_window) if self.spacing else None,
             replace_playlist_key=replace_key,
+            dedupe=self.dedupe,
         )
 
     def public(self) -> dict[str, Any]:
@@ -71,6 +74,7 @@ class Preset:
             "limit": self.limit,
             "spacing": self.spacing,
             "spacing_window": self.spacing_window,
+            "dedupe": self.dedupe,
             "last_run_at": self.last_run_at,
             "last_track_count": self.last_track_count,
         }
