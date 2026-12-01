@@ -4,28 +4,57 @@
 
 A Windows-first companion application for creating genuinely randomized, ordered music playlists in Plex, ready to play in Plexamp.
 
-## Current status
+> **Early preview (v0.1.0).** Tested on one Windows 10 PC with one Plex Media Server. Expect rough edges.
 
-Early development. The current milestone includes:
-- Plex browser PIN sign-in using an Ed25519 device key and signed device JWT.
-- Remote Plex Media Server discovery through the signed-in Plex account.
-- Server-specific access tokens stored locally.
-- Windows Credential Manager integration for persistent secrets.
-- A local browser UI to authorize Plex and test remote server connections.
-- Music-library section discovery after a server connection is verified.
-- Unbiased Fisher–Yates shuffling of every track in a library, using cryptographically secure randomness.
-- Creation of an ordinary Plex playlist in that shuffled order, with a read-back check that Plex stored the exact order. Tested against a simulated server only so far.
-- Filters built on the page from the fields your Plex server supports (track, album and artist fields; AND/OR groups), a random sample of N tracks, optional artist or album spacing, and replacing the tracks of a playlist this app made earlier.
+## Status
+
+Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (125 tests) running against a simulated Plex server.
+
+**Verified on a real Plex server**
+- Plex sign-in, server discovery and library listing.
+- Shuffling a whole library into one playlist: 244,514 tracks, with every position read back from Plex and checked. It took about 2 hours 20 minutes, almost all of it Plex adding tracks.
+- Genre and mood filters.
+- A random sample of N tracks.
+- Replacing the tracks of a playlist this app made, keeping the same playlist.
+- Pairing a phone over home Wi-Fi.
+
+**Tested in simulation only**
+- Other filter fields (year, rating, duration and the rest) and AND/OR groups.
+- Keeping the same artist or album apart.
+- Creating playlists from a paired phone.
+- Reconnecting to a running job after a page reload.
+
+**Not yet tested**
+- The double-click Windows launcher.
+- Phone access over Tailscale.
+- Windows 11, other PCs and other Plex servers. Other operating systems aren't supported: secrets are stored only in Windows Credential Manager.
+
+**Known limitations**
+- Very large playlists are slow to build: Plex takes longer to add each batch as the playlist grows.
+- Phone access uses plain HTTP on your home network.
 
 This is a companion application, not a Plexamp modification or a replacement for Plex Media Server.
 
+## How it works
+
+1. Sign in with Plex's own PIN page and find your servers and music libraries.
+2. Read every track in the library, or only those matching your filters, with bounded pagination.
+3. Shuffle with Fisher–Yates, using `secrets.randbelow` for unbiased random numbers. Optionally keep a random sample, and optionally keep the same artist or album apart (which makes the order less than perfectly random).
+4. Write an ordinary Plex audio playlist in that order, 200 tracks per request, or replace the tracks of one this app made.
+5. Read the playlist back and check that every position matches; if not, report it and leave the playlist for you to inspect.
+6. Play it in Plexamp.
+
 ## Start the app (Windows)
+
+*The launcher is new and not yet tested on Windows. If it doesn't work, use the manual steps under Windows quick start.*
 
 Double-click **`Start Plexamp True Random.bat`** in the project folder. It updates to the latest version (if Git is installed), sets up Python on first run, starts the app and opens it in your browser. Keep its window open while you use the app; close it to stop. If the app is already running, it just opens the browser and never stops a running copy, which may be creating a playlist.
 
 To start it from your desktop, right-click the file and choose **Send to → Desktop (create shortcut)**.
 
 ## Use it from your phone
+
+*Pairing over home Wi-Fi is verified; creating playlists from a phone is tested in simulation only.*
 
 1. On the PC, under **Phone access**, choose **Turn on phone access**. The first time, Windows may ask whether Python can use the network: allow **Private networks** only.
 2. On your phone, connected to the same Wi-Fi, open the address shown (for example `http://192.168.100.98:8766/`) and enter the 6-digit pairing code.
@@ -34,6 +63,8 @@ To start it from your desktop, right-click the file and choose **Send to → Des
 Phone access is off until you turn it on, and the PC must be on and running the app. Each phone pairs once; you can remove paired phones on the PC. A phone can browse libraries and create or replace playlists, but it can't sign in to or out of Plex, manage phone access, or see any Plex token. Codes expire after 10 minutes and are cancelled after 5 wrong attempts. Traffic between phone and PC is plain HTTP on your home network.
 
 ### Away from home, with Tailscale
+
+*Not yet tested with real Tailscale devices.*
 
 [Tailscale](https://tailscale.com) connects your own devices over an encrypted private network, with nothing opened on your router.
 
@@ -59,7 +90,7 @@ python -m uvicorn plexamp_true_random.main:app --host 127.0.0.1 --port 8765
 
 Open http://127.0.0.1:8765 in your browser and select **Connect to Plex**.
 
-The app binds to loopback only. Do not change the host to 0.0.0.0 or expose this development UI to your LAN or the public internet.
+The app listens on 127.0.0.1 only. Optional phone access (off by default) opens a separate, paired listener on your home network; see above. Don't change `--host` to `0.0.0.0` or expose the app to the public internet.
 
 Run tests:
 
@@ -75,33 +106,24 @@ python -m pytest
 - On Windows, the account token, server tokens, and device private key are stored through Windows Credential Manager (DPAPI-backed).
 - Tokens are never returned by the browser UI or written to the repository.
 - Pending PIN state is held in memory and expires when the app exits.
-- The UI is intended for local use on a trusted Windows desktop only.
+- The UI is intended for use on a trusted Windows PC. Phone access, if you turn it on, is limited to paired phones and to playlist features.
 
 If Windows Credential Manager is unavailable, secret persistence fails closed; there is no plaintext fallback.
-
-## Planned workflow
-
-1. Connect securely to a Plex account and discover remote servers.
-2. Enumerate music libraries with bounded pagination.
-3. Generate an unbiased permutation using Fisher–Yates and unbiased bounded random values.
-4. Create a normal ordered Plex audio playlist.
-5. Read the playlist back and verify exact membership and order.
-6. Play the playlist in Plexamp.
 
 ## Design principles
 
 - No dependence on Plex's built-in shuffle endpoint for randomization.
 - Preserve Plex rating keys and track metadata.
-- Handle very large libraries efficiently.
+- Handle very large libraries with bounded memory and pagination.
 - Keep credentials local and protected by the operating system.
 - Test randomization independently and make it reproducible where appropriate.
 
-## Planned v1 stack
+## Built with
 
-- Python
-- FastAPI
-- Lightweight local browser UI
-- Plex Media Server API
+- Python 3.11+, FastAPI and uvicorn
+- httpx for the Plex Media Server API
+- keyring (Windows Credential Manager) and cryptography (Ed25519 device key)
+- A local browser UI with no build step
 
 The randomization engine is independently tested and may reuse concepts from [Echolivity/foo-true-random](https://github.com/Echolivity/foo-true-random).
 
