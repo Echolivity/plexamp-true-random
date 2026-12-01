@@ -107,6 +107,8 @@ def test_device_limit_and_removal():
         ("/api/plex/connect", False), ("/api/plex/pin/1", False), ("/api/plex/disconnect", False),
         ("/api/phone", False), ("/api/phone/enable", False), ("/api/phone/devices/abcd1234", False),
         ("/docs", False), ("/openapi.json", False), ("/api/plex/servers/abc/other", False),
+        ("/api/cycles", True), ("/api/cycles/0000abcd/next", True), ("/api/cycles/0000abcd", False),
+        ("/api/plex/playlists/jobs/x/cancel", True),
     ],
 )
 def test_phone_route_allowlist(path, allowed):
