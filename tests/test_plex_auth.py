@@ -6,7 +6,12 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from plexamp_true_random.plex.auth import PlexDeviceKey, PlexPinClient, build_auth_url, PlexPin
+from plexamp_true_random.plex.auth import (
+    PlexDeviceKey,
+    PlexPin,
+    PlexPinClient,
+    build_auth_url,
+)
 
 
 def decode_segment(value: str) -> dict:

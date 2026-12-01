@@ -5,10 +5,10 @@ Playlist mutation is kept out of this first connectivity milestone.
 """
 from __future__ import annotations
 
-import asyncio
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from typing import Self
 from urllib.parse import urlsplit
 
 import httpx
@@ -101,7 +101,7 @@ class PlexClient:
             transport=transport,
         )
 
-    async def __aenter__(self) -> "PlexClient":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *_: object) -> None:

@@ -11,6 +11,7 @@ import json
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from typing import Self
 from urllib.parse import urlencode
 
 import httpx
@@ -40,11 +41,11 @@ class PlexDeviceKey:
     private_key: Ed25519PrivateKey
 
     @classmethod
-    def generate(cls) -> "PlexDeviceKey":
+    def generate(cls) -> PlexDeviceKey:
         return cls(Ed25519PrivateKey.generate())
 
     @classmethod
-    def from_private_bytes(cls, value: bytes) -> "PlexDeviceKey":
+    def from_private_bytes(cls, value: bytes) -> PlexDeviceKey:
         return cls(Ed25519PrivateKey.from_private_bytes(value))
 
     def private_bytes(self) -> bytes:
@@ -126,7 +127,7 @@ class PlexPinClient:
             transport=transport,
         )
 
-    async def __aenter__(self) -> "PlexPinClient":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *_: object) -> None:
