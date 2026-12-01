@@ -38,3 +38,4 @@ The target library is large. Enumeration must be paginated, avoid loading unnece
 - Playlist creation endpoint behavior and ordering semantics.
 - Whether the native C++ randomizer is worth integrating after the Python implementation is validated.
 - Packaging and Windows installer strategy.
+- Android support. Playback already works: playlists live on the Plex server, so Plexamp on Android plays them. Open question is whether playlists can be *created* from a phone. Preferred option: keep the companion on the Windows PC and add an Android-friendly way to trigger it. This conflicts with the loopback-only binding above, so it needs its own authentication design. Running the companion on Android itself would need a replacement for Windows Credential Manager token storage. Blocked on resolving Plex connectivity.
