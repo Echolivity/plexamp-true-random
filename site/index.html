@@ -136,8 +136,9 @@
       <p>Give them the same chance as everything else. Plexamp True Random is free, open source and ready for an early look.</p>
       <div class="actions"><a class="btn btn-primary" href="https://github.com/Echolivity/plexamp-true-random">Get it on GitHub ↗</a><a class="btn btn-secondary" href="https://github.com/Echolivity/plexamp-true-random#readme">Read the setup guide</a></div>
       <p class="requirements">WINDOWS · PYTHON 3.11+ · PLEX MEDIA SERVER · PLEXAMP</p>
+      <p class="requirements">MANUAL SETUP SHOWN ABOVE IS THE VERIFIED START PATH; THE DOUBLE-CLICK LAUNCHER IS STILL UNTESTED.</p>
     </div>
-    <div class="terminal"><span class="comment"># Clone the project</span><br><span class="cmd">git clone</span> https://github.com/Echolivity/plexamp-true-random<br><br><span class="comment"># Open the project folder and launch</span><br><span class="cmd">Start Plexamp True Random.bat</span><br><br><span class="comment"># Then connect to Plex in your browser</span><br>http://127.0.0.1:8765</div>
+    <div class="terminal"><span class="comment"># Clone the project</span><br><span class="cmd">git clone</span> https://github.com/Echolivity/plexamp-true-random<br><span class="cmd">cd</span> plexamp-true-random<br><br><span class="comment"># Create the environment and install</span><br><span class="cmd">py -3.11 -m venv .venv</span><br><span class="cmd">.\\.venv\\Scripts\\Activate.ps1</span><br><span class="cmd">python -m pip install -e ".[dev]"</span><br><br><span class="comment"># Start the app</span><br><span class="cmd">python -m uvicorn plexamp_true_random.main:app --host 127.0.0.1 --port 8765</span><br><br><span class="comment"># Open in your browser</span><br>http://127.0.0.1:8765</div>
   </section>
 </main>
 <footer><div class="wrap footer-inner"><p><span class="footer-brand">ECHOLIVITY</span> &nbsp; / &nbsp; PLEXAMP TRUE RANDOM &nbsp; / &nbsp; <a href="https://github.com/Echolivity/plexamp-true-random">SOURCE ON GITHUB ↗</a></p><p>Not affiliated with Plex, Inc. Plex and Plexamp are trademarks of their owner.</p></div></footer>
