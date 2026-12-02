@@ -1,204 +1,145 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Plexamp True Random: a fair shuffle for your Plex music library</title>
-<meta name="description" content="Plexamp True Random builds genuinely shuffled Plex playlists with Fisher–Yates and cryptographic randomness, checks every position, and runs on your own PC. Free and open source.">
-<meta property="og:title" content="Plexamp True Random">
-<meta property="og:description" content="Your library. Unpredictable. A fair, verified shuffle for Plex and Plexamp.">
-<meta property="og:type" content="website">
-<meta name="theme-color" content="#090a0c">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23090a0c'/%3E%3Cpath d='M5 10v4M8.5 7v10M12 9v6M15.5 5v14M19 8v8' stroke='%23e6a83b' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
-<style>
-body{margin:0;background:#090a0c}
-a{color:#f2c46e;text-decoration:none}a:hover{color:#ffd994}
-h1,h2,h3,p{margin:0}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#10110f">
+  <title>Plexamp True Random — Give every track a fair shot</title>
+  <meta name="description" content="A genuinely unbiased shuffle for your Plex music library. Build a fixed-order playlist with Fisher–Yates, cryptographic randomness and a track-by-track verification.">
+  <meta property="og:title" content="Plexamp True Random">
+  <meta property="og:description" content="Your music. No popularity contest. A fair, verified shuffle for Plexamp.">
+  <meta property="og:type" content="website">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    :root{--bg:#10110f;--panel:#171915;--panel2:#1d201a;--ink:#f0eee6;--muted:#a4a79b;--line:#34382e;--acid:#d6f36a;--acid-dark:#b9d84c;--orange:#e5a45c;--mono:"DM Mono",monospace;--sans:"DM Sans",sans-serif;--display:"Manrope",sans-serif;--max:1160px}
+    *{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:90px}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 var(--sans);-webkit-font-smoothing:antialiased}
+    a{color:inherit;text-decoration:none}a:focus-visible{outline:2px solid var(--acid);outline-offset:4px}button,a{-webkit-tap-highlight-color:transparent}
+    .wrap{width:min(var(--max),calc(100% - 48px));margin:auto}.mono{font:12px var(--mono);letter-spacing:.12em;text-transform:uppercase}.eyebrow{display:flex;align-items:center;gap:11px;color:var(--acid)}.eyebrow:before{content:"";width:26px;height:1px;background:currentColor}.muted{color:var(--muted)}
+    .topbar{height:78px;border-bottom:1px solid #292c25;display:flex;align-items:center}.nav{display:flex;align-items:center;justify-content:space-between;gap:24px}.brand{display:flex;align-items:center;gap:12px;font:600 13px var(--mono);letter-spacing:.16em}.brand-mark{width:34px;height:34px;border:1px solid #515746;border-radius:9px;display:grid;place-items:center;color:var(--acid)}.brand-mark svg{width:19px}.navlinks{display:flex;align-items:center;gap:28px;color:#c1c4b8;font-size:14px}.navlinks a:hover{color:var(--acid)}.nav-cta{border:1px solid #555b49;padding:9px 15px;border-radius:8px;color:var(--ink)!important}
+    .hero{padding:88px 0 86px;display:grid;grid-template-columns:1.03fr .97fr;gap:64px;align-items:center;position:relative}.hero:before{content:"";position:absolute;z-index:-1;width:580px;height:580px;right:-180px;top:-160px;background:radial-gradient(circle,rgba(214,243,106,.09),transparent 68%);pointer-events:none}.hero-copy{max-width:590px}.hero h1{font:700 clamp(48px,6.4vw,82px)/.99 var(--display);letter-spacing:-.065em;margin:24px 0 24px}.hero h1 span{color:var(--acid)}.lede{font-size:19px;line-height:1.65;color:#c0c2b8;max-width:550px}.actions{display:flex;gap:12px;flex-wrap:wrap;margin:30px 0 25px}.btn{min-height:48px;padding:12px 19px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;gap:10px;font-weight:700;font-size:14px;transition:transform .18s,background .18s}.btn:hover{transform:translateY(-2px)}.btn-primary{background:var(--acid);color:#171b0d}.btn-primary:hover{background:#e3ff80}.btn-secondary{border:1px solid #505548;color:var(--ink)}.hero-meta{color:#858a7c;font:11px var(--mono);letter-spacing:.1em}
+    .preview{background:#191c16;border:1px solid #3a4030;border-radius:16px;padding:22px;box-shadow:0 28px 90px #0008;transform:rotate(1deg);position:relative}.preview:after{content:"";position:absolute;inset:9px -9px -9px 9px;border:1px solid #343a2a;border-radius:16px;z-index:-1}.preview-head{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #34382e;padding:2px 0 17px}.library{display:flex;align-items:center;gap:13px}.cover{width:48px;height:48px;border-radius:9px;background:linear-gradient(145deg,#d6f36a,#78913b 50%,#26301a);display:grid;place-items:center;color:#19200d}.cover svg{width:23px}.library strong{display:block;font:700 16px var(--display)}.library small{display:block;color:#929889;font:10px var(--mono);letter-spacing:.1em;margin-top:3px}.live{font:10px var(--mono);letter-spacing:.1em;color:var(--acid);border:1px solid #52603a;border-radius:20px;padding:5px 8px}.track-list{padding:10px 0 5px}.track{display:grid;grid-template-columns:36px 1fr 34px;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid #2b2f26}.track:last-child{border:0}.track-no{font:11px var(--mono);color:#858b7b}.track-title{font-weight:600;font-size:13px;display:block;line-height:1.35}.track-artist{font-size:11px;color:#969b8d;display:block;margin-top:3px}.wave{display:flex;align-items:center;justify-content:flex-end;gap:2px;height:22px}.wave i{display:block;width:2px;border-radius:2px;background:#85965a}.wave i:nth-child(1),.wave i:nth-child(7){height:7px}.wave i:nth-child(2),.wave i:nth-child(6){height:13px}.wave i:nth-child(3),.wave i:nth-child(5){height:18px}.wave i:nth-child(4){height:10px}.verified{margin-top:10px;padding:12px 13px;background:#222a19;border:1px solid #465331;border-radius:8px;display:flex;gap:10px;align-items:center;color:#d6f36a;font-size:12px}.verified svg{width:17px;flex:none}.preview-note{font:10px var(--mono);color:#858b7b;margin:12px 0 0}
+    .proof{border-top:1px solid #2a2d26;border-bottom:1px solid #2a2d26;background:#141611}.proof-grid{display:grid;grid-template-columns:repeat(3,1fr);padding:30px 0;gap:30px}.proof-item{padding-left:24px;border-left:1px solid #3a3e31}.proof-item:first-child{padding-left:0;border:0}.proof-num{font:700 clamp(25px,3vw,37px)/1.1 var(--display);letter-spacing:-.04em;color:var(--acid)}.proof-label{font-size:13px;color:#aeb2a4;margin-top:8px;max-width:250px}
+    section.content{padding:100px 0 0}.section-head{max-width:650px;margin-bottom:38px}.section-head h2,.split-copy h2,.privacy h2,.closing h2{font:700 clamp(34px,4.4vw,52px)/1.08 var(--display);letter-spacing:-.05em;margin:17px 0}.section-head p:last-child{color:var(--muted);max-width:570px}
+    .steps{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);border-radius:13px;overflow:hidden}.step{padding:25px 23px;background:var(--panel);min-height:208px;border-right:1px solid var(--line)}.step:last-child{border:0}.step-no{font:12px var(--mono);color:var(--acid)}.step h3,.feature h3{font:700 19px var(--display);margin:18px 0 8px;letter-spacing:-.02em}.step p,.feature p{font-size:14px;color:var(--muted);margin:0}
+    .split{display:grid;grid-template-columns:.85fr 1.15fr;gap:72px;align-items:start}.split-copy{position:sticky;top:120px}.split-copy p{color:var(--muted);max-width:390px}.features{display:grid;grid-template-columns:1fr 1fr;gap:12px}.feature{background:var(--panel);border:1px solid #30342a;border-radius:11px;padding:22px;min-height:185px}.feature-icon{width:28px;height:28px;color:var(--acid)}.feature h3{font-size:17px;margin:14px 0 6px}.feature p{font-size:13px}
+    .playlist-points{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:36px}.point{padding:19px;background:#151812;border:1px solid #30342a;border-radius:10px}.point b{display:block;font:700 15px var(--display);margin-bottom:5px}.point span{font-size:13px;color:var(--muted)}
+    .privacy{margin-top:100px;background:#1a1e14;border:1px solid #414a30;border-radius:15px;padding:40px;display:grid;grid-template-columns:.85fr 1.15fr;gap:55px}.privacy h2{font-size:39px}.privacy-copy{display:grid;grid-template-columns:1fr 1fr;gap:25px}.privacy-copy b{font:700 14px var(--display)}.privacy-copy p{font-size:13px;color:#aeb49d;margin:6px 0 0}
+    .status{margin-top:100px}.status-intro{display:flex;justify-content:space-between;gap:30px;align-items:end;margin-bottom:28px}.status-intro p{max-width:430px;color:var(--muted);font-size:13px}.status-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.status-card{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:22px}.status-label{font:11px var(--mono);letter-spacing:.09em;margin-bottom:16px}.good{color:var(--acid)}.sim{color:var(--orange)}.pending{color:#a5aa9a}.status-card ul{margin:0;padding-left:17px;color:#c4c7bc;font-size:13px}.status-card li{padding:4px 0}.caveat{font-size:12px;color:#939889;margin-top:14px}
+    .closing{margin:100px 0 90px;background:var(--acid);color:#1a1e11;border-radius:15px;padding:45px;display:grid;grid-template-columns:1fr .8fr;gap:40px;align-items:center}.closing .eyebrow{color:#39451f}.closing h2{font-size:clamp(35px,4vw,49px);max-width:550px}.closing p{color:#3f482e;max-width:560px}.closing .btn-primary{background:#1b2111;color:var(--acid)}.closing .btn-secondary{border-color:#75864b;color:#1b2111}.requirements{font:11px var(--mono);color:#596443;margin-top:16px}.terminal{background:#1b2111;color:#e4ebd1;border-radius:10px;padding:21px;font:12px/2 var(--mono);overflow-wrap:anywhere}.terminal .comment{color:#89966e}.terminal .cmd{color:var(--acid)}
+    footer{border-top:1px solid #2b2e27;padding:25px 0 35px;color:#858a7c;font-size:12px}.footer-inner{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}.footer-brand{font:11px var(--mono);letter-spacing:.12em;color:#d9ddcf}
+    @media(max-width:900px){.hero{grid-template-columns:1fr;gap:48px;padding-top:65px}.hero-copy{max-width:700px}.preview{max-width:560px;width:100%;margin:0 auto}.steps{grid-template-columns:1fr 1fr}.step:nth-child(2){border-right:0}.step:nth-child(-n+2){border-bottom:1px solid var(--line)}.split{grid-template-columns:1fr;gap:30px}.split-copy{position:static}.privacy{grid-template-columns:1fr;gap:25px}.status-grid{grid-template-columns:1fr 1fr}.status-card:last-child{grid-column:1/-1}.closing{grid-template-columns:1fr}.terminal{max-width:600px}}
+    @media(max-width:620px){.wrap{width:min(100% - 34px,var(--max))}.topbar{height:66px}.navlinks a:not(.nav-cta){display:none}.navlinks{gap:0}.hero{padding:58px 0 58px;gap:42px}.hero h1{font-size:clamp(47px,14vw,70px)}.lede{font-size:17px}.preview{padding:16px;transform:none}.proof-grid{grid-template-columns:1fr;gap:20px;padding:24px 0}.proof-item{padding:0 0 0 16px;border-left:1px solid #3a3e31!important}.proof-num{font-size:30px}.proof-label{margin-top:3px}.content{padding-top:74px!important}.steps{grid-template-columns:1fr}.step{min-height:0;border-right:0;border-bottom:1px solid var(--line)}.step:nth-child(2){border-bottom:1px solid var(--line)}.step:last-child{border-bottom:0}.features{grid-template-columns:1fr}.feature{min-height:0}.playlist-points{grid-template-columns:1fr}.privacy{padding:25px;margin-top:75px}.privacy h2{font-size:34px}.privacy-copy{grid-template-columns:1fr 1fr;gap:20px}.status{margin-top:75px}.status-intro{display:block}.status-grid{grid-template-columns:1fr}.status-card:last-child{grid-column:auto}.closing{padding:28px;margin:75px 0 65px}.footer-inner{display:block}.footer-inner p+p{margin-top:8px}}
+    @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{transition:none!important}}
+  </style>
 </head>
 <body>
-<div style="background: radial-gradient(ellipse at 80% 0%, rgba(230,168,59,0.10), transparent 40rem), #090a0c; color: #f3f0e9; font-family: 'DM Sans', system-ui, sans-serif; font-size: 17px; line-height: 1.6; min-height: 100vh">
-
-<header style="max-width: 1200px; margin: 0 auto; padding: 26px 32px; display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap">
-<a href="#top" style="display: flex; align-items: center; gap: 12px; color: #f3f0e9">
-<span style="width: 38px; height: 38px; border: 1px solid #3a3f47; border-radius: 10px; display: grid; place-items: center; color: #e6a83b">
-<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 10v4M8 6v12M12 9v6M16 4v16M20 8v8"/></svg>
-</span>
-<span style="font-family: 'DM Mono', monospace; font-size: 14px; font-weight: 500; letter-spacing: 0.16em">ECHOLIVITY</span>
-</a>
-<nav aria-label="Main" style="display: flex; align-items: center; gap: 26px; flex-wrap: wrap; font-size: 15px">
-<a href="#how" style="color: #b9bdc5">How it works</a>
-<a href="#features" style="color: #b9bdc5">Features</a>
-<a href="#privacy" style="color: #b9bdc5">Privacy</a>
-<a href="#status" style="color: #b9bdc5">Status</a>
-<a href="https://github.com/Echolivity/plexamp-true-random" style="color: #f3f0e9; border: 1px solid #3a3f47; border-radius: 10px; padding: 10px 16px; min-height: 44px; box-sizing: border-box; display: inline-flex; align-items: center; gap: 8px; font-weight: 600">
-<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 19c-4 1.5-4-2-6-2.5m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg>
-GitHub
-</a>
-</nav>
+<header class="topbar">
+  <div class="wrap nav">
+    <a class="brand" href="#top" aria-label="Echolivity home">
+      <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 9v6M8 5v14M12 9v6M16 3v18M20 8v8"/></svg></span>
+      ECHOLIVITY
+    </a>
+    <nav class="navlinks" aria-label="Main navigation">
+      <a href="#how">How it works</a><a href="#features">Features</a><a href="#proof">The method</a><a href="#status">Status</a>
+      <a class="nav-cta" href="https://github.com/Echolivity/plexamp-true-random">View on GitHub ↗</a>
+    </nav>
+  </div>
 </header>
-
-<section id="top" style="max-width: 1200px; margin: 0 auto; padding: 56px 32px 88px; display: flex; flex-wrap: wrap; align-items: center; gap: 56px">
-<div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 26px">
-<p style="font-family: 'DM Mono', monospace; font-size: 13px; letter-spacing: 0.14em; color: #e6a83b; display: flex; align-items: center; gap: 12px"><span style="width: 28px; height: 1px; background: #e6a83b"></span>A DIFFERENT KIND OF SHUFFLE</p>
-<h1 style="font-family: 'Space Grotesk', sans-serif; font-weight: 600; font-size: clamp(48px, 7vw, 88px); line-height: 0.98; letter-spacing: -0.04em">Your library.<br><span style="color: #e6a83b">Unpredictable.</span></h1>
-<p style="font-size: 20px; color: #b9bdc5; max-width: 34em">Give every track in your Plex music library a fair chance. Plexamp True Random builds a genuinely shuffled playlist, in a fixed order you can check, ready to play in Plexamp.</p>
-<div style="display: flex; flex-wrap: wrap; gap: 12px">
-<a href="#start" style="background: #e6a83b; color: #1a1204; font-weight: 700; border-radius: 12px; padding: 14px 24px; min-height: 48px; box-sizing: border-box; display: inline-flex; align-items: center">Get started</a>
-<a href="#how" style="color: #f3f0e9; border: 1px solid #3a3f47; border-radius: 12px; padding: 14px 24px; min-height: 48px; box-sizing: border-box; display: inline-flex; align-items: center; font-weight: 600">See how it works</a>
-</div>
-<p style="font-family: 'DM Mono', monospace; font-size: 12px; letter-spacing: 0.1em; color: #969ba5">EARLY PREVIEW v0.1&nbsp; / &nbsp;WINDOWS&nbsp; / &nbsp;MIT LICENSED</p>
-</div>
-
-<div style="flex: 1 1 400px; min-width: 0; max-width: 500px; margin: 0 auto; background: #111317; border: 1px solid #292d34; border-radius: 22px; padding: 26px; box-shadow: 0 40px 120px rgba(0,0,0,0.55)">
-<div style="display: flex; align-items: center; gap: 16px; padding-bottom: 20px; border-bottom: 1px solid #292d34">
-<div style="width: 64px; height: 64px; border-radius: 14px; background: conic-gradient(from 210deg, #e6a83b, #f2c46e, #8b5a13, #e6a83b); display: grid; place-items: center; flex: none">
-<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#1a1204" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
-</div>
-<div style="min-width: 0">
-<p style="font-family: 'Space Grotesk', sans-serif; font-size: 20px; font-weight: 600">True Random · Music</p>
-<p style="font-family: 'DM Mono', monospace; font-size: 13px; color: #969ba5">244,514 TRACKS</p>
-</div>
-</div>
-<ol style="list-style: none; margin: 0; padding: 10px 0; display: flex; flex-direction: column">
-<li style="display: flex; align-items: center; gap: 16px; padding: 10px 0; border-bottom: 1px solid #1c1f24"><span style="font-family: 'DM Mono', monospace; font-size: 13px; color: #969ba5; width: 54px">000001</span><span style="flex: 1; min-width: 0"><span style="display: block; font-weight: 600">Dictionary</span><span style="display: block; font-size: 14px; color: #969ba5">Hooverphonic</span></span></li>
-<li style="display: flex; align-items: center; gap: 16px; padding: 10px 0; border-bottom: 1px solid #1c1f24"><span style="font-family: 'DM Mono', monospace; font-size: 13px; color: #969ba5; width: 54px">000002</span><span style="flex: 1; min-width: 0"><span style="display: block; font-weight: 600">Roaring Lion</span><span style="display: block; font-size: 14px; color: #969ba5">Alpha &amp; Omega meets The Disciples</span></span></li>
-<li style="display: flex; align-items: center; gap: 16px; padding: 10px 0; border-bottom: 1px solid #1c1f24"><span style="font-family: 'DM Mono', monospace; font-size: 13px; color: #969ba5; width: 54px">000003</span><span style="flex: 1; min-width: 0"><span style="display: block; font-weight: 600">Dirty Work</span><span style="display: block; font-size: 14px; color: #969ba5">Steely Dan</span></span></li>
-<li style="display: flex; align-items: center; gap: 16px; padding: 10px 0; border-bottom: 1px solid #1c1f24"><span style="font-family: 'DM Mono', monospace; font-size: 13px; color: #969ba5; width: 54px">000004</span><span style="flex: 1; min-width: 0"><span style="display: block; font-weight: 600">A Little Warm Death</span><span style="display: block; font-size: 14px; color: #969ba5">Cassandra Wilson</span></span></li>
-<li style="display: flex; align-items: center; gap: 16px; padding: 10px 0"><span style="font-family: 'DM Mono', monospace; font-size: 13px; color: #969ba5; width: 54px">000005</span><span style="flex: 1; min-width: 0"><span style="display: block; font-weight: 600">Old Time Shimmy</span><span style="display: block; font-size: 14px; color: #969ba5">John Lee Hooker</span></span></li>
-</ol>
-<div style="display: flex; align-items: center; gap: 10px; background: rgba(139,196,155,0.10); border: 1px solid rgba(139,196,155,0.28); color: #a9d8b6; border-radius: 12px; padding: 12px 14px; font-size: 14px">
-<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-<span>Order verified: 244,514 of 244,514 positions match</span>
-</div>
-<p style="margin-top: 12px; font-size: 13px; color: #969ba5">Illustration. The track count and the order check are from a real run; the tracks shown are examples.</p>
-</div>
-</section>
-
-<section aria-label="Proof" style="border-top: 1px solid #1c1f24; border-bottom: 1px solid #1c1f24; background: #0c0d10">
-<div style="max-width: 1200px; margin: 0 auto; padding: 44px 32px; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 32px">
-<div><p style="font-family: 'Space Grotesk', sans-serif; font-size: 44px; font-weight: 600; letter-spacing: -0.03em; color: #e6a83b">244,514</p><p style="color: #b9bdc5">tracks shuffled into one playlist on a real Plex server</p></div>
-<div><p style="font-family: 'Space Grotesk', sans-serif; font-size: 44px; font-weight: 600; letter-spacing: -0.03em; color: #e6a83b">Every position</p><p style="color: #b9bdc5">read back from Plex and checked against the shuffle</p></div>
-<div><p style="font-family: 'Space Grotesk', sans-serif; font-size: 44px; font-weight: 600; letter-spacing: -0.03em; color: #e6a83b">n! orders</p><p style="color: #b9bdc5">each equally likely: Fisher–Yates with cryptographic randomness</p></div>
-</div>
-</section>
-
-<section id="how" style="max-width: 1200px; margin: 0 auto; padding: 104px 32px 40px; display: flex; flex-direction: column; gap: 48px">
-<div style="display: flex; flex-direction: column; gap: 14px; max-width: 720px">
-<p style="font-family: 'DM Mono', monospace; font-size: 13px; letter-spacing: 0.14em; color: #e6a83b">HOW IT WORKS</p>
-<h2 style="font-family: 'Space Grotesk', sans-serif; font-size: clamp(34px, 4.4vw, 52px); font-weight: 600; letter-spacing: -0.03em; line-height: 1.05">From your whole library to a playlist in four steps.</h2>
-</div>
-<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px">
-<div style="background: #111317; border: 1px solid #292d34; border-radius: 18px; padding: 28px; display: flex; flex-direction: column; gap: 12px"><p style="font-family: 'DM Mono', monospace; font-size: 13px; color: #e6a83b">01</p><h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 22px; font-weight: 600">Connect Plex</h3><p style="color: #b9bdc5; font-size: 16px">Approve a code on Plex’s own sign-in page. Your password never touches the app.</p></div>
-<div style="background: #111317; border: 1px solid #292d34; border-radius: 18px; padding: 28px; display: flex; flex-direction: column; gap: 12px"><p style="font-family: 'DM Mono', monospace; font-size: 13px; color: #e6a83b">02</p><h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 22px; font-weight: 600">Pick your music</h3><p style="color: #b9bdc5; font-size: 16px">Use the whole library, or filter on the fields your server reports, such as genre and mood, with all/any rules and groups.</p></div>
-<div style="background: #111317; border: 1px solid #292d34; border-radius: 18px; padding: 28px; display: flex; flex-direction: column; gap: 12px"><p style="font-family: 'DM Mono', monospace; font-size: 13px; color: #e6a83b">03</p><h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 22px; font-weight: 600">Shuffle, truly</h3><p style="color: #b9bdc5; font-size: 16px">Fisher–Yates with cryptographic randomness. Keep all tracks or a random sample of any size.</p></div>
-<div style="background: #111317; border: 1px solid #292d34; border-radius: 18px; padding: 28px; display: flex; flex-direction: column; gap: 12px"><p style="font-family: 'DM Mono', monospace; font-size: 13px; color: #e6a83b">04</p><h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 22px; font-weight: 600">Play in Plexamp</h3><p style="color: #b9bdc5; font-size: 16px">An ordinary Plex playlist appears, its order checked track by track. Pin it, download it, press play.</p></div>
-</div>
-</section>
-
-<section id="features" style="max-width: 1200px; margin: 0 auto; padding: 72px 32px 40px; display: flex; flex-direction: column; gap: 48px">
-<div style="display: flex; flex-direction: column; gap: 14px; max-width: 720px">
-<p style="font-family: 'DM Mono', monospace; font-size: 13px; letter-spacing: 0.14em; color: #e6a83b">FEATURES</p>
-<h2 style="font-family: 'Space Grotesk', sans-serif; font-size: clamp(34px, 4.4vw, 52px); font-weight: 600; letter-spacing: -0.03em; line-height: 1.05">Fair by design. Yours to shape.</h2>
-</div>
-<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1px; background: #292d34; border: 1px solid #292d34; border-radius: 18px; overflow: hidden">
-<div style="background: #0c0d10; padding: 34px; display: flex; flex-direction: column; gap: 12px">
-<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#e6a83b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
-<h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 21px; font-weight: 600">Fair by the math</h3><p style="color: #b9bdc5; font-size: 16px">Every possible order is equally likely. No weighting by plays, ratings or recency.</p></div>
-<div style="background: #0c0d10; padding: 34px; display: flex; flex-direction: column; gap: 12px">
-<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#e6a83b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-<h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 21px; font-weight: 600">An order you can trust</h3><p style="color: #b9bdc5; font-size: 16px">After Plex saves the playlist, the app reads it back and checks every single position.</p></div>
-<div style="background: #0c0d10; padding: 34px; display: flex; flex-direction: column; gap: 12px">
-<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#e6a83b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4 2v-8L3 5z"/></svg>
-<h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 21px; font-weight: 600">Filters from your server</h3><p style="color: #b9bdc5; font-size: 16px">Fields and values come from your own server. Genre and mood are verified on a real server; the others are tested in simulation.</p></div>
-<div style="background: #0c0d10; padding: 34px; display: flex; flex-direction: column; gap: 12px">
-<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#e6a83b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h7M18 4v4M15 16v4"/></svg>
-<h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 21px; font-weight: 600">Size and spacing</h3><p style="color: #b9bdc5; font-size: 16px">Take 500 tracks or all of them. Optional artist or album spacing is tested in simulation only.</p></div>
-<div style="background: #0c0d10; padding: 34px; display: flex; flex-direction: column; gap: 12px">
-<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#e6a83b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/></svg>
-<h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 21px; font-weight: 600">Refresh in place</h3><p style="color: #b9bdc5; font-size: 16px">Re-shuffle a playlist the app made, and Plex keeps it as the same playlist rather than a new one.</p></div>
-<div style="background: #0c0d10; padding: 34px; display: flex; flex-direction: column; gap: 12px">
-<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#e6a83b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg>
-<h3 style="font-family: 'Space Grotesk', sans-serif; font-size: 21px; font-weight: 600">From your phone</h3><p style="color: #b9bdc5; font-size: 16px">Pair once with a 6-digit code over home Wi-Fi. Access from anywhere through Tailscale is built but not yet tested.</p></div>
-</div>
-</section>
-
-<section style="max-width: 1200px; margin: 0 auto; padding: 104px 32px 40px; display: flex; flex-wrap: wrap; gap: 56px; align-items: flex-start">
-<div style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
-<p style="font-family: 'DM Mono', monospace; font-size: 13px; letter-spacing: 0.14em; color: #e6a83b">WHY A PLAYLIST</p>
-<h2 style="font-family: 'Space Grotesk', sans-serif; font-size: clamp(34px, 4.4vw, 52px); font-weight: 600; letter-spacing: -0.03em; line-height: 1.05">A shuffle you can keep.</h2>
-<p style="color: #b9bdc5; font-size: 18px">The shuffle is decided once and saved as a real playlist. You can see it, pin it, download it, and come back to it tomorrow.</p>
-</div>
-<ul style="flex: 1 1 480px; min-width: 0; list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px">
-<li style="display: flex; gap: 16px; padding: 20px 22px; border: 1px solid #292d34; border-radius: 16px; background: #111317"><span style="font-family: 'DM Mono', monospace; color: #e6a83b; font-size: 14px; padding-top: 3px">→</span><span><strong style="display: block; font-size: 18px">No repeats until the end</strong><span style="color: #b9bdc5; font-size: 16px">Each track plays once before anything comes round again.</span></span></li>
-<li style="display: flex; gap: 16px; padding: 20px 22px; border: 1px solid #292d34; border-radius: 16px; background: #111317"><span style="font-family: 'DM Mono', monospace; color: #e6a83b; font-size: 14px; padding-top: 3px">→</span><span><strong style="display: block; font-size: 18px">Same order on every device</strong><span style="color: #b9bdc5; font-size: 16px">Phone, desktop or car: it is one playlist on your Plex server.</span></span></li>
-<li style="display: flex; gap: 16px; padding: 20px 22px; border: 1px solid #292d34; border-radius: 16px; background: #111317"><span style="font-family: 'DM Mono', monospace; color: #e6a83b; font-size: 14px; padding-top: 3px">→</span><span><strong style="display: block; font-size: 18px">Pick up where you left off</strong><span style="color: #b9bdc5; font-size: 16px">The order stays put between sessions, so you can carry on tomorrow.</span></span></li>
-</ul>
-</section>
-
-<section id="privacy" style="max-width: 1200px; margin: 0 auto; padding: 104px 32px 40px">
-<div style="background: #111317; border: 1px solid #292d34; border-radius: 24px; padding: clamp(28px, 5vw, 56px); display: flex; flex-wrap: wrap; gap: 40px">
-<div style="flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
-<p style="font-family: 'DM Mono', monospace; font-size: 13px; letter-spacing: 0.14em; color: #e6a83b">PRIVACY</p>
-<h2 style="font-family: 'Space Grotesk', sans-serif; font-size: clamp(30px, 3.6vw, 44px); font-weight: 600; letter-spacing: -0.03em; line-height: 1.05">Runs on your PC. Answers to you.</h2>
-</div>
-<div style="flex: 2 1 480px; min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 24px 32px">
-<div><strong style="display: block; font-size: 17px">Local by default</strong><p style="color: #b9bdc5; font-size: 15px">The app only listens on your own computer until you choose otherwise.</p></div>
-<div><strong style="display: block; font-size: 17px">Sign-ins stay locked away</strong><p style="color: #b9bdc5; font-size: 15px">Plex tokens live in Windows Credential Manager and are never shown on a page.</p></div>
-<div><strong style="display: block; font-size: 17px">Phone access is opt-in</strong><p style="color: #b9bdc5; font-size: 15px">Off until you switch it on. Phones pair with a code and can be removed any time.</p></div>
-<div><strong style="display: block; font-size: 17px">Source you can read</strong><p style="color: #b9bdc5; font-size: 15px">Every line, and every test, is on GitHub.</p></div>
-</div>
-</div>
-</section>
-
-<section id="status" style="max-width: 1200px; margin: 0 auto; padding: 104px 32px 0; display: flex; flex-direction: column; gap: 32px">
-<div style="display: flex; flex-direction: column; gap: 14px; max-width: 760px">
-<p style="font-family: 'DM Mono', monospace; font-size: 13px; letter-spacing: 0.14em; color: #e6a83b">STATUS · EARLY PREVIEW v0.1</p>
-<h2 style="font-family: 'Space Grotesk', sans-serif; font-size: clamp(30px, 3.6vw, 44px); font-weight: 600; letter-spacing: -0.03em; line-height: 1.05">What’s verified, and what isn’t yet.</h2>
-<p style="color: #b9bdc5">Checked on 1 December 2026 on one Windows 10 PC with one Plex Media Server and a 244,514-track library. Simulation means the automated tests against a simulated Plex server.</p>
-</div>
-<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px">
-<div style="background: #111317; border: 1px solid #292d34; border-radius: 18px; padding: 28px"><p style="font-family: 'DM Mono', monospace; font-size: 12px; letter-spacing: 0.12em; color: #8bc49b; margin-bottom: 14px">● VERIFIED ON A REAL SERVER</p>
-<ul style="margin: 0; padding-left: 18px; color: #d8d4cb; font-size: 15px; display: grid; gap: 8px"><li>Plex sign-in, server discovery, library listing</li><li>Whole-library playlist: 244,514 tracks, every position checked (about 2 h 20 min)</li><li>Genre and mood filters</li><li>Random sample of N tracks</li><li>Replacing a playlist the app made</li><li>Pairing a phone over home Wi-Fi</li></ul></div>
-<div style="background: #111317; border: 1px solid #292d34; border-radius: 18px; padding: 28px"><p style="font-family: 'DM Mono', monospace; font-size: 12px; letter-spacing: 0.12em; color: #e6a83b; margin-bottom: 14px">● TESTED IN SIMULATION ONLY</p>
-<ul style="margin: 0; padding-left: 18px; color: #d8d4cb; font-size: 15px; display: grid; gap: 8px"><li>Other filter fields and AND/OR groups</li><li>Artist and album spacing</li><li>Creating playlists from a paired phone</li><li>Reconnecting to a running job after a reload</li><li>Stopping a running job</li><li>Rolling cycles</li><li>Presets</li><li>Skipping duplicate songs</li></ul></div>
-<div style="background: #111317; border: 1px solid #292d34; border-radius: 18px; padding: 28px"><p style="font-family: 'DM Mono', monospace; font-size: 12px; letter-spacing: 0.12em; color: #969ba5; margin-bottom: 14px">○ NOT YET TESTED</p>
-<ul style="margin: 0; padding-left: 18px; color: #d8d4cb; font-size: 15px; display: grid; gap: 8px"><li>The double-click Windows launcher</li><li>Phone access over Tailscale</li><li>Windows 11, other PCs and other Plex servers</li></ul>
-<p style="margin-top: 16px; font-size: 14px; color: #969ba5">Known limits: very large playlists are slow to build, and phone access uses plain HTTP on your home network.</p></div>
-</div>
-</section>
-
-<section id="start" style="max-width: 1200px; margin: 0 auto; padding: 104px 32px 112px; display: flex; flex-wrap: wrap; gap: 48px; align-items: center">
-<div style="flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 18px">
-<p style="font-family: 'DM Mono', monospace; font-size: 13px; letter-spacing: 0.14em; color: #e6a83b">GET STARTED</p>
-<h2 style="font-family: 'Space Grotesk', sans-serif; font-size: clamp(36px, 5vw, 60px); font-weight: 600; letter-spacing: -0.03em; line-height: 1">Press play on your whole library.</h2>
-<p style="color: #b9bdc5; font-size: 18px">You need Windows, Python 3.11 or newer, a Plex Media Server with a music library, and Plexamp. The double-click launcher is new and untested; the guide has manual steps.</p>
-<div style="display: flex; flex-wrap: wrap; gap: 12px">
-<a href="https://github.com/Echolivity/plexamp-true-random" style="background: #e6a83b; color: #1a1204; font-weight: 700; border-radius: 12px; padding: 14px 24px; min-height: 48px; box-sizing: border-box; display: inline-flex; align-items: center">Get it on GitHub</a>
-<a href="https://github.com/Echolivity/plexamp-true-random#readme" style="color: #f3f0e9; border: 1px solid #3a3f47; border-radius: 12px; padding: 14px 24px; min-height: 48px; box-sizing: border-box; display: inline-flex; align-items: center; font-weight: 600">Read the guide</a>
-</div>
-</div>
-<div style="flex: 1 1 440px; min-width: 0; background: #0c0d10; border: 1px solid #292d34; border-radius: 18px; overflow: hidden">
-<div style="display: flex; gap: 8px; padding: 14px 18px; border-bottom: 1px solid #1c1f24" aria-hidden="true"><span style="width: 11px; height: 11px; border-radius: 50%; background: #3a3f47"></span><span style="width: 11px; height: 11px; border-radius: 50%; background: #3a3f47"></span><span style="width: 11px; height: 11px; border-radius: 50%; background: #3a3f47"></span></div>
-<pre style="margin: 0; padding: 24px; font-family: 'DM Mono', monospace; font-size: 14px; line-height: 1.9; color: #d8d4cb; white-space: pre-wrap; overflow-wrap: anywhere"><span style="color: #969ba5"># 1. Get the code</span>
-git clone https://github.com/Echolivity/plexamp-true-random
-
-<span style="color: #969ba5"># 2. Double-click in the folder</span>
-<span style="color: #f2c46e">Start Plexamp True Random.bat</span>
-
-<span style="color: #969ba5"># 3. Connect Plex in the page that opens</span>
-http://127.0.0.1:8765</pre>
-</div>
-</section>
-
-<footer style="border-top: 1px solid #1c1f24">
-<div style="max-width: 1200px; margin: 0 auto; padding: 32px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; font-size: 14px; color: #969ba5">
-<p><span style="font-family: 'DM Mono', monospace; letter-spacing: 0.12em; color: #f3f0e9">ECHOLIVITY</span>&nbsp; / &nbsp;Plexamp True Random</p>
-<p>Not affiliated with Plex, Inc. Plex and Plexamp are trademarks of their owner.</p>
-</div>
-</footer>
-</div>
+<main id="top">
+  <div class="wrap hero">
+    <div class="hero-copy">
+      <p class="eyebrow mono">A better way to shuffle</p>
+      <h1>Your music.<br><span>No favourites.</span></h1>
+      <p class="lede">A genuinely fair shuffle for your Plex library. Every track gets an equal shot — then the finished playlist is checked against Plex, position by position.</p>
+      <div class="actions">
+        <a class="btn btn-primary" href="#get-started">Get the app <span aria-hidden="true">↗</span></a>
+        <a class="btn btn-secondary" href="#how">See how it works</a>
+      </div>
+      <p class="hero-meta">FREE &amp; OPEN SOURCE&nbsp; / &nbsp;WINDOWS&nbsp; / &nbsp;EARLY PREVIEW v0.1</p>
+    </div>
+    <div class="preview" aria-label="Illustrative playlist preview">
+      <div class="preview-head">
+        <div class="library">
+          <div class="cover"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 9v6M8 5v14M12 9v6M16 3v18M20 8v8"/></svg></div>
+          <div><strong>Whole Library</strong><small>YOUR PLEX MUSIC · 244,514 TRACKS</small></div>
+        </div>
+        <span class="live">SHUFFLED</span>
+      </div>
+      <div class="track-list">
+        <div class="track"><span class="track-no">001</span><span><span class="track-title">Dictionary</span><span class="track-artist">Hooverphonic</span></span><span class="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>
+        <div class="track"><span class="track-no">002</span><span><span class="track-title">Roaring Lion</span><span class="track-artist">Alpha &amp; Omega meets The Disciples</span></span><span class="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>
+        <div class="track"><span class="track-no">003</span><span><span class="track-title">Dirty Work</span><span class="track-artist">Steely Dan</span></span><span class="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>
+        <div class="track"><span class="track-no">004</span><span><span class="track-title">A Little Warm Death</span><span class="track-artist">Cassandra Wilson</span></span><span class="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>
+        <div class="track"><span class="track-no">005</span><span><span class="track-title">Old Time Shimmy</span><span class="track-artist">John Lee Hooker</span></span><span class="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>
+      </div>
+      <div class="verified"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg><span>244,514 / 244,514 positions verified</span></div>
+      <p class="preview-note">TRACKS SHOWN ARE ILLUSTRATIVE · VERIFICATION FIGURE FROM A REAL RUN</p>
+    </div>
+  </div>
+  <section class="proof" id="proof">
+    <div class="wrap proof-grid">
+      <div class="proof-item"><div class="proof-num">244,514</div><div class="proof-label">tracks shuffled into one playlist on a real Plex server</div></div>
+      <div class="proof-item"><div class="proof-num">100%</div><div class="proof-label">of playlist positions read back and checked after writing</div></div>
+      <div class="proof-item"><div class="proof-num">n!</div><div class="proof-label">possible track orders, equally likely under Fisher–Yates</div></div>
+    </div>
+  </section>
+  <section class="content wrap" id="how">
+    <div class="section-head"><p class="eyebrow mono">The workflow</p><h2>From library to listening. No mystery shuffle.</h2><p>It works with Plex, not around it. The result is a normal playlist you can open in Plexamp on any of your devices.</p></div>
+    <div class="steps">
+      <article class="step"><span class="step-no">01 / CONNECT</span><h3>Sign in to Plex</h3><p>Approve the app through Plex’s own PIN sign-in page. Your Plex password never enters the app.</p></article>
+      <article class="step"><span class="step-no">02 / CHOOSE</span><h3>Pick your music</h3><p>Use the whole library or narrow it down with filters such as genre and mood.</p></article>
+      <article class="step"><span class="step-no">03 / SHUFFLE</span><h3>Give it a fair mix</h3><p>Fisher–Yates, powered by Python’s cryptographic random source. Keep all tracks or take a random sample.</p></article>
+      <article class="step"><span class="step-no">04 / VERIFY</span><h3>Press play</h3><p>The app writes a Plex playlist, reads it back and checks the order. Then it’s ready in Plexamp.</p></article>
+    </div>
+  </section>
+  <section class="content wrap" id="features">
+    <div class="split">
+      <div class="split-copy"><p class="eyebrow mono">Built around the music</p><h2>Random means random. The rest is up to you.</h2><p>No play-count bias. No algorithm quietly pushing the familiar tracks. Just a fair order, with useful controls when you want them.</p></div>
+      <div class="features">
+        <article class="feature"><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg><h3>Fair by construction</h3><p>Fisher–Yates with cryptographic randomness. Each possible ordering has the same probability.</p></article>
+        <article class="feature"><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m5 12 4 4L19 6"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg><h3>Checked, not assumed</h3><p>Reads the saved playlist back from Plex and compares every position with the intended order.</p></article>
+        <article class="feature"><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5h16M4 12h10M4 19h7M18 10v8M15 15l3 3 3-3"/></svg><h3>Filters and samples</h3><p>Choose tracks by library metadata or take a random sample of a size you choose.</p></article>
+        <article class="feature"><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/></svg><h3>Refresh in place</h3><p>Re-shuffle a playlist created by the app while keeping the same Plex playlist.</p></article>
+        <article class="feature"><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg><h3>Pair your phone</h3><p>Pair over your home Wi-Fi with a short code. Phone playlist creation is simulation-tested, not yet real-server verified.</p></article>
+        <article class="feature"><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h4"/></svg><h3>Keep a fixed order</h3><p>A regular Plex playlist: browse it, pin it, download it, and continue listening later.</p></article>
+      </div>
+    </div>
+    <div class="playlist-points">
+      <div class="point"><b>No repeats before the end</b><span>Every included track appears once in the playlist.</span></div>
+      <div class="point"><b>One playlist everywhere</b><span>Your devices all see the same order from Plex.</span></div>
+      <div class="point"><b>Pick up where you left off</b><span>The order stays fixed until you choose to refresh it.</span></div>
+    </div>
+  </section>
+  <section class="wrap privacy">
+    <div><p class="eyebrow mono">Your library stays yours</p><h2>Local first. No cloud account. No password collection.</h2></div>
+    <div class="privacy-copy">
+      <div><b>Runs on your Windows PC</b><p>The local browser app listens on your own computer by default.</p></div>
+      <div><b>Credentials stay protected</b><p>Plex tokens and the device key are stored in Windows Credential Manager.</p></div>
+      <div><b>Phone access is opt-in</b><p>It is off until enabled. Paired phones can be removed. Home-network traffic is plain HTTP.</p></div>
+      <div><b>Open source</b><p>MIT licensed. Inspect the implementation, tests and security notes on GitHub.</p></div>
+    </div>
+  </section>
+  <section class="wrap status" id="status">
+    <div class="status-intro"><div class="section-head" style="margin:0"><p class="eyebrow mono">Straight talk</p><h2>Early preview. Here’s the real status.</h2></div><p>Last checked 1 December 2026 on one Windows 10 PC, one Plex Media Server and a 244,514-track library. Simulation refers to the automated test suite against a simulated Plex server.</p></div>
+    <div class="status-grid">
+      <article class="status-card"><p class="status-label good">● VERIFIED ON A REAL SERVER</p><ul><li>Plex sign-in, server discovery and library listing</li><li>Whole-library playlist: 244,514 tracks, every position checked (about 2 h 20 min)</li><li>Genre and mood filters</li><li>Random sample of N tracks</li><li>Replacing a playlist created by the app</li><li>Phone pairing over home Wi-Fi</li></ul></article>
+      <article class="status-card"><p class="status-label sim">● SIMULATION TESTED ONLY</p><ul><li>Other filter fields and AND/OR groups</li><li>Artist and album spacing</li><li>Creating playlists from a paired phone</li><li>Reconnect after page reload and stop a running job</li><li>Rolling cycles and presets</li><li>Skipping duplicate songs</li></ul></article>
+      <article class="status-card"><p class="status-label pending">○ NOT YET TESTED</p><ul><li>Double-click Windows launcher</li><li>Phone access over Tailscale</li><li>Windows 11, other PCs and other Plex servers</li></ul><p class="caveat">Known limits: very large playlists take time to build. Phone access uses plain HTTP on your home network. Other operating systems are not supported.</p></article>
+    </div>
+  </section>
+  <section class="wrap closing" id="get-started">
+    <div>
+      <p class="eyebrow mono">Make your library feel new again</p>
+      <h2>There are tracks in your collection you haven’t heard in years.</h2>
+      <p>Give them the same chance as everything else. Plexamp True Random is free, open source and ready for an early look.</p>
+      <div class="actions"><a class="btn btn-primary" href="https://github.com/Echolivity/plexamp-true-random">Get it on GitHub ↗</a><a class="btn btn-secondary" href="https://github.com/Echolivity/plexamp-true-random#readme">Read the setup guide</a></div>
+      <p class="requirements">WINDOWS · PYTHON 3.11+ · PLEX MEDIA SERVER · PLEXAMP</p>
+    </div>
+    <div class="terminal"><span class="comment"># Clone the project</span><br><span class="cmd">git clone</span> https://github.com/Echolivity/plexamp-true-random<br><br><span class="comment"># Open the project folder and launch</span><br><span class="cmd">Start Plexamp True Random.bat</span><br><br><span class="comment"># Then connect to Plex in your browser</span><br>http://127.0.0.1:8765</div>
+  </section>
+</main>
+<footer><div class="wrap footer-inner"><p><span class="footer-brand">ECHOLIVITY</span> &nbsp; / &nbsp; PLEXAMP TRUE RANDOM &nbsp; / &nbsp; <a href="https://github.com/Echolivity/plexamp-true-random">SOURCE ON GITHUB ↗</a></p><p>Not affiliated with Plex, Inc. Plex and Plexamp are trademarks of their owner.</p></div></footer>
 </body>
 </html>
