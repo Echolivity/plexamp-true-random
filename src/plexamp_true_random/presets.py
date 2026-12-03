@@ -1,6 +1,6 @@
 """Presets: saved playlist settings that can be refreshed with one tap.
 
-A preset remembers a library, its filters, how many tracks, and spacing, plus
+A preset remembers a library, its filters, how many tracks and duplicate handling, plus
 the playlist it fills. Refreshing it shuffles again with the same settings and
 replaces that playlist's tracks, so Plex keeps it as the same playlist.
 
@@ -18,16 +18,16 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from .dedupe import DedupeMode
 from .playlist import (
+    Journal,
     PlaylistClient,
     PlaylistOptions,
     ProgressCallback,
     ReplaceRefusedError,
     ShuffledPlaylist,
-    Spacing,
     create_shuffled_playlist,
     find_replaceable,
 )
@@ -45,8 +45,6 @@ class Preset:
     library_key: str
     filters: dict[str, Any] | None = None
     limit: int | None = None
-    spacing: Literal["artist", "album"] | None = None
-    spacing_window: int = 3
     dedupe: DedupeMode | None = None
     description: str = ""
     playlist_key: str | None = None
@@ -58,7 +56,6 @@ class Preset:
         return PlaylistOptions(
             filters=filters,
             limit=self.limit,
-            spacing=Spacing(self.spacing, self.spacing_window) if self.spacing else None,
             replace_playlist_key=replace_key,
             dedupe=self.dedupe,
         )
@@ -72,8 +69,6 @@ class Preset:
             "description": self.description,
             "playlist_key": self.playlist_key,
             "limit": self.limit,
-            "spacing": self.spacing,
-            "spacing_window": self.spacing_window,
             "dedupe": self.dedupe,
             "last_run_at": self.last_run_at,
             "last_track_count": self.last_track_count,
@@ -89,7 +84,7 @@ class PresetStore:
         self._records.write(preset.id, asdict(preset))
 
     def load(self, preset_id: str) -> Preset:
-        return Preset(**self._records.read(preset_id))
+        return _from_record(self._records.read(preset_id))
 
     def list(self) -> list[Preset]:
         presets = [self.load(i) for i in self._records.ids()]
@@ -97,6 +92,16 @@ class PresetStore:
 
     def delete(self, preset_id: str) -> None:
         self._records.delete(preset_id)
+
+
+def _from_record(data: dict[str, Any]) -> Preset:
+    """Build a preset, ignoring the spacing settings older versions saved."""
+    spaced = data.pop("spacing", None)
+    data.pop("spacing_window", None)
+    if spaced:
+        parts = data.get("description", "").split(" · ")
+        data["description"] = " · ".join(p for p in parts if " spacing " not in p)
+    return Preset(**data)
 
 
 def new_preset(**fields: Any) -> Preset:
@@ -119,6 +124,7 @@ async def run_preset(
     filters: FiltersFactory,
     randbelow: RandBelow | None = None,
     on_progress: ProgressCallback | None = None,
+    journal: Journal | None = None,
 ) -> tuple[Preset, ShuffledPlaylist]:
     """Shuffle again with the preset's settings into its own playlist."""
     preset = store.load(preset_id)
@@ -139,5 +145,6 @@ async def run_preset(
         options=preset.options(await filters(), replace_key),
         randbelow=randbelow,
         on_progress=on_progress,
+        journal=journal,
     )
     return record_run(store, preset, result), result

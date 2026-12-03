@@ -187,7 +187,7 @@ def test_batches_and_mismatch_descriptions():
     assert describe_mismatch(["1", "2"], ["1"]) == "playlist has 1 tracks, expected 2"
 
 
-# --- options: filters, size, spacing, replace ------------------------------
+# --- options: filters, size, one per artist, replace ------------------------------
 
 from fake_plex import FakeTrack
 
@@ -195,9 +195,7 @@ from plexamp_true_random.playlist import (
     APP_MARKER,
     PlaylistOptions,
     ReplaceRefusedError,
-    Spacing,
 )
-from plexamp_true_random.spacing import count_violations
 
 
 @pytest.mark.asyncio
@@ -250,18 +248,21 @@ async def test_no_matching_tracks_creates_nothing():
 
 
 @pytest.mark.asyncio
-async def test_artist_spacing_is_applied_and_verified():
-    tracks = [FakeTrack(str(1000 + i), artist=f"Artist {i % 12}") for i in range(600)]
+async def test_one_song_per_artist_is_applied_and_verified():
+    tracks = [FakeTrack(str(1000 + i), title=f"Song {i}", artist=f"Artist {i % 12}") for i in range(600)]
+    tracks += [FakeTrack(str(2000 + i), title=f"Comp {i}", artist="Various Artists") for i in range(5)]
     server = FakePlexServer(rich_tracks=tracks)
     async with client_for(server) as plex:
         result = await create_shuffled_playlist(
-            plex, machine_identifier="abc123", library_key="7", title="Spaced",
-            options=PlaylistOptions(spacing=Spacing(by="artist", window=4)),
+            plex, machine_identifier="abc123", library_key="7", title="One each",
+            options=PlaylistOptions(dedupe="artist"),
         )
     artist_of = {t.key: t.artist for t in tracks}
     stored = server.playlists[result.playlist_key]
-    assert sorted(stored) == sorted(artist_of)
-    assert count_violations(stored, artist_of.get, 4) <= 4
+    named = [artist_of[k] for k in stored if artist_of[k] != "Various Artists"]
+    assert sorted(named) == sorted(f"Artist {i}" for i in range(12))  # each artist exactly once
+    assert sum(artist_of[k] == "Various Artists" for k in stored) == 5  # unattributed tracks all kept
+    assert result.track_count == 17 and result.duplicates_skipped == 588
 
 
 @pytest.mark.asyncio

@@ -164,7 +164,7 @@ def test_filter_schema_choices_and_count_endpoints(plex_setup):
     assert bad_section.status_code == 422
 
 
-def test_playlist_job_with_filters_limit_spacing_and_replace(plex_setup):
+def test_playlist_job_with_filters_limit_and_replace(plex_setup):
     plex_setup.rich_tracks = [
         FakeTrack(str(1000 + i), artist=f"A{i % 9}", genres=("11",) if i % 2 else ("12",))
         for i in range(300)
@@ -174,7 +174,7 @@ def test_playlist_job_with_filters_limit_spacing_and_replace(plex_setup):
     body = {
         "machine_identifier": "abc123", "library_key": "7", "title": "Odd rock",
         "filters": {"match": "all", "rules": [{"field": "album.genre", "operator": "=", "values": ["11"]}]},
-        "limit": 100, "spacing": "artist", "spacing_window": 3,
+        "limit": 100,
     }
     with TestClient(app) as client:
         job = wait_for_job(client, client.post("/api/plex/playlists", json=body).json()["job_id"])
@@ -240,9 +240,11 @@ def test_a_running_job_can_be_cancelled(plex_setup, monkeypatch):
         again = client.post("/api/plex/playlists",
                             json={"machine_identifier": "abc123", "library_key": "7"})
     assert cancelled["status"] == "cancelled"
-    assert "nothing was deleted" in cancelled["error"]
+    assert "The playlist is unfinished" in cancelled["error"] and "Unfinished playlists" in cancelled["error"]
     assert 0 < len(plex_setup.playlists["9000"]) < 450  # partly written, left in place
     assert again.status_code == 202  # the slot is free again
+    [pending] = [w for w in main._writes.list() if w.playlist_key == "9000"]
+    assert len(pending.order) == 450
 
 
 def test_cancel_unknown_job(plex_setup):
@@ -273,7 +275,7 @@ def test_rolling_cycle_through_the_api(plex_setup, cycle_store):
 
 def test_cycle_cannot_be_combined_with_other_modes(plex_setup, cycle_store):
     with TestClient(app) as client:
-        for extra in ({"limit": 10}, {"spacing": "artist"}, {"replace_playlist_key": "1"}):
+        for extra in ({"limit": 10}, {"replace_playlist_key": "1"}):
             response = client.post("/api/plex/playlists", json={
                 "machine_identifier": "abc123", "library_key": "7", "cycle_size": 100, **extra,
             })
@@ -328,3 +330,31 @@ def test_duplicates_option_through_the_api_and_presets(plex_setup, preset_store)
         bad = client.post("/api/plex/playlists", json={**body, "dedupe": "fuzzy"})
     assert again["track_count"] == 30 and again["duplicates_skipped"] == 30
     assert bad.status_code == 422
+
+
+def test_interrupted_preset_refresh_is_listed_and_finished_through_the_api(plex_setup, preset_store):
+    plex_setup.rich_tracks = [FakeTrack(str(8000 + i), title=f"S{i}", artist=f"A{i % 5}") for i in range(900)]
+    body = {"machine_identifier": "abc123", "library_key": "7", "title": "Daily", "save_preset": True}
+    with TestClient(app) as client:
+        made = wait_for_job(client, client.post("/api/plex/playlists", json=body).json()["job_id"])
+        assert made["status"] == "done" and client.get("/api/unfinished").json() == []
+        [preset] = client.get("/api/presets").json()
+        plex_setup.fail_put_after = plex_setup._puts + 1  # the refresh breaks after clearing + 1 batch
+        failed = wait_for_job(client, client.post(f"/api/presets/{preset['id']}/run").json()["job_id"])
+        assert failed["status"] == "failed" and "unfinished (" in failed["error"], failed
+        [pending] = client.get("/api/unfinished").json()
+        assert pending["replacing"] and pending["playlist_key"] == made["playlist_key"]
+        assert pending["preset_id"] == preset["id"] and pending["track_count"] == 900
+        plex_setup.fail_put_after = None
+        stale = preset_store.load(preset["id"])
+        stale.last_track_count = None  # so the test can see the resume record the run
+        preset_store.save(stale)
+        done = wait_for_job(client, client.post(f"/api/unfinished/{pending['id']}/resume").json()["job_id"])
+        assert done["status"] == "done" and done["kind"] == "resume" and done["track_count"] == 900
+        assert client.get("/api/unfinished").json() == []
+        [after] = client.get("/api/presets").json()
+        missing = client.post("/api/unfinished/0123abcd/resume")
+        forget_missing = client.delete("/api/unfinished/0123abcd")
+    assert after["last_track_count"] == 900
+    assert sorted(plex_setup.playlists[made["playlist_key"]]) == sorted(t.key for t in plex_setup.rich_tracks)
+    assert missing.status_code == 404 and forget_missing.status_code == 404

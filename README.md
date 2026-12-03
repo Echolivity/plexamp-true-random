@@ -8,7 +8,7 @@ A Windows-first companion application for creating genuinely randomized, ordered
 
 ## Status
 
-Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (166 tests) running against a simulated Plex server.
+Checked on 3 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (199 tests) running against a simulated Plex server.
 
 **Verified on a real Plex server**
 - Plex sign-in, server discovery and library listing.
@@ -20,13 +20,15 @@ Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Me
 
 **Tested in simulation only**
 - Other filter fields (year, rating, duration and the rest) and AND/OR groups.
-- Keeping the same artist or album apart.
 - Creating playlists from a paired phone.
 - Reconnecting to a running job after a page reload.
 - Stopping a running job.
+- Complete-read check (count and duplicate check, with retries).
+- Finishing unfinished playlists.
+- Verification receipts, re-checking and the standalone checker.
 - Rolling cycles.
 - Presets.
-- Skipping duplicate songs.
+- Skipping duplicate songs and one song per artist.
 
 **Not yet tested**
 - The double-click Windows launcher.
@@ -42,25 +44,66 @@ This is a companion application, not a Plexamp modification or a replacement for
 ## How it works
 
 1. Sign in with Plex's own PIN page and find your servers and music libraries.
-2. Read every track in the library, or only those matching your filters, with bounded pagination.
-3. Shuffle with Fisher–Yates, using `secrets.randbelow` for unbiased random numbers. Optionally keep a random sample, and optionally keep the same artist or album apart (which makes the order less than perfectly random).
-4. Write an ordinary Plex audio playlist in that order, 200 tracks per request, or replace the tracks of one this app made.
-5. Read the playlist back and check that every position matches; if not, report it and leave the playlist for you to inspect.
+2. Read every track in the library, or only those matching your filters, page by page. The read is accepted only if Plex's track count before and after matches the number of tracks read and no track appears twice; otherwise it is retried, up to three times, and then stopped with an error. This catches a library that changes mid-read (for example while Plex is scanning), which could otherwise skip or repeat tracks.
+3. Shuffle with Fisher–Yates, using `secrets.randbelow` for unbiased random numbers. Optionally skip repeats (duplicate songs, or all but one song per artist) and keep a random sample. Every option keeps the order fully random.
+4. Save the intended order on this PC, then write an ordinary Plex audio playlist in that order, 200 tracks per request, or replace the tracks of one this app made.
+5. Read the playlist back and check that every position matches. Only then is the saved order removed. If anything doesn't match, it's reported and the playlist is listed under **Unfinished playlists**.
 6. Play it in Plexamp.
 
-A running job can be stopped at any time. Tracks already written stay in Plex; nothing is deleted.
+A running job can be stopped at any time. The message says exactly what was changed in Plex.
 
-## Skipping duplicate songs
+## Verification receipts
 
 *Tested in simulation only.*
 
-Under **Duplicates**, choose **Skip duplicate songs** to keep one copy of each song with the same title and artist. Matching ignores case, accents, punctuation and "&" versus "and", so *Roots Rock Reggae* and *Roots, Rock, Reggae* count as one song. **Also skip other versions** goes further: it ignores bracketed notes and dash suffixes in titles (live, remastered, remix) and featured artists. The copy that's kept is the first one in the shuffled order, so each copy is equally likely to be kept and the order stays fully random. Tracks with no title are never merged. Presets and rolling cycles remember this setting.
+Every playlist that is written and verified gets a receipt, kept in `%APPDATA%\PlexampTrueRandom\receipts` (the newest 30; no tokens). It records:
+
+- **What was eligible:** the library, filters, which repeats were skipped and the sample size, with counts of eligible tracks, candidates (after skipping repeats) and tracks in the playlist.
+- **Checks, computed from the data, not assumed:** no track listed twice by Plex; every eligible track is a candidate (unless repeats were skipped); no track twice in the playlist; for a full shuffle, every candidate exactly once; for a sample, the right number, all drawn from the candidates; every position read back from Plex matches. If any check before writing fails, nothing is written.
+- **Randomness:** Fisher–Yates using `secrets.randbelow`.
+- **Fingerprints:** SHA-256 of the rating keys as UTF-8, joined with a newline (no trailing newline). The eligible and candidate fingerprints use the keys in ascending numeric order; the order and read-back fingerprints use playlist order.
+- **The full order,** with titles and artists.
+
+Under **Receipts** on the app page:
+
+- **Check again** reads the playlist from Plex now and compares every position with the receipt, so you can see whether it has changed since. It changes nothing.
+- **Receipt** downloads the JSON file.
+- **Order (CSV)** downloads position, rating key, title and artist.
+
+To check a receipt without the app, run `python tools/verify_receipt.py receipt-xxxxxxxx.json`. It uses only Python's standard library, recomputes the fingerprints from the track list, and checks for duplicates and matching counts.
+
+Rolling cycle batches are verified the same way but don't get receipts yet.
+
+## Unfinished playlists
+
+*Tested in simulation only.*
+
+If writing is interrupted (you press Stop, the connection drops, the app closes, or Plex returns an error), the playlist is left partly written. When replacing, its old tracks are already gone. The intended order is saved in `%APPDATA%\PlexampTrueRandom\unfinished` before writing starts, so the playlist appears under **Unfinished playlists**:
+
+- **Finish** reads the playlist back from Plex. If it holds the start of the intended order, only the rest is added; otherwise its tracks are replaced. Then every position is checked, as usual. A preset's playlist is recorded against the preset once finished.
+- **Forget** stops listing it and changes nothing in Plex.
+
+If the playlist was deleted in Plex meanwhile, Finish makes a new one. If it's no longer marked as made by this app, Finish refuses. Rolling cycles don't use this list: a cycle only moves on after a verified write, so pressing **Next** again rewrites the same batch.
+
+## Skipping repeats
+
+*Tested in simulation only.*
+
+Under **Repeats**:
+
+- **Skip duplicate songs** keeps one copy of each song with the same title and artist. Matching ignores case, accents, punctuation and "&" versus "and", so *Roots Rock Reggae* and *Roots, Rock, Reggae* count as one song. Tracks with no title are never merged.
+- **Also skip other versions** goes further: it ignores bracketed notes and dash suffixes in titles (live, remastered, remix) and featured artists.
+- **One song per artist** keeps a single track by each artist. Featured artists are ignored ("Artist feat. Guest" counts as Artist). On compilations the track artist is used. Tracks with no known artist, or credited only to "Various Artists", are all kept.
+
+How it stays fair: the tracks are shuffled, the first copy of each song (or artist) is kept, and the kept tracks are shuffled again with fresh randomness. The first shuffle makes every copy equally likely to be kept. The second is needed because otherwise an artist with many tracks would tend to land near the top. Tests check every possible outcome on small examples to confirm that each song and each order is equally likely. Presets and rolling cycles remember this setting.
+
+Earlier versions offered artist and album *spacing*. It was removed because it made the order less than fully random. Presets saved with spacing still load and simply run without it.
 
 ## Presets
 
 *Tested in simulation only.*
 
-When creating a playlist, tick **Save these settings as a preset you can refresh in one tap**. The preset remembers the library, filters, how many tracks and spacing, and the playlist it made, with a plain-English summary such as "Mood is Bittersweet · 25 tracks · artist spacing 3".
+When creating a playlist, tick **Save these settings as a preset you can refresh in one tap**. The preset remembers the library, filters, how many tracks and which repeats to skip, and the playlist it made, with a plain-English summary such as "Mood is Bittersweet · 25 tracks · one song per artist".
 
 Under **Presets**, **Refresh** shuffles again with the same settings and replaces the tracks in the same playlist; it works from the PC or a paired phone. If the playlist was deleted in Plex, a new one is made; if it's no longer marked as made by this app, the refresh is refused. Presets are stored in `%APPDATA%\PlexampTrueRandom\presets` (no secrets). **Remove** forgets a preset on this PC; its playlist stays in Plex. Rolling cycles are saved automatically, so they don't need a preset.
 

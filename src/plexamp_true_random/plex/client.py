@@ -372,7 +372,8 @@ class PlexClient:
             for node in nodes:
                 rating_key = node.attrib.get("ratingKey")
                 if not rating_key:
-                    continue
+                    # Skipping it would silently leave a track out of the shuffle.
+                    raise PlexProtocolError("Plex returned a track without a rating key")
                 yield PlexTrack(
                     rating_key=rating_key,
                     title=node.attrib.get("title", ""),

@@ -1,22 +1,22 @@
 """Create a truly shuffled Plex playlist and verify its order.
 
 Flow: enumerate the tracks in a music library (optionally filtered by Plex),
-shuffle with Fisher-Yates, optionally keep a random sample and space out
-artists or albums, write an ordinary Plex playlist in batches (new, or replacing
+shuffle with Fisher-Yates, optionally skip duplicates or keep one track per
+artist and keep a random sample, write an ordinary Plex playlist in batches (new, or replacing
 the contents of one this app made), then read the playlist back and confirm
 Plex stored exactly the intended order. Nothing here talks to Plex except
 through the ``PlexClient`` methods it is given.
 """
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Hashable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal, Protocol
+from typing import Any, Protocol
 
-from .dedupe import DedupeMode, drop_duplicates
+from .dedupe import DedupeMode, shuffle_unique
 from .plex.client import PlexError, PlexPlaylist, PlexTrack
 from .randomizer import RandBelow, shuffle_tracks
-from .spacing import space_out
+from .receipts import coverage, fingerprint
 
 DEFAULT_BATCH_SIZE = 200
 """Rating keys per request. Keys travel in the request URL, so batches keep
@@ -45,6 +45,10 @@ class PlaylistClient(Protocol):
 
     def iter_playlist_item_keys(self, playlist_key: str) -> AsyncIterator[str]: ...
 
+    async def count_tracks(
+        self, library_key: str, filters: Sequence[tuple[str, str]] = ()
+    ) -> int: ...
+
     async def list_audio_playlists(self) -> list[PlexPlaylist]: ...
 
     async def clear_playlist(self, playlist_key: str) -> None: ...
@@ -54,17 +58,21 @@ class PlaylistClient(Protocol):
     async def existing_rating_keys(self, rating_keys: Sequence[str]) -> set[str]: ...
 
 
-@dataclass(frozen=True, slots=True)
-class Spacing:
-    by: Literal["artist", "album"]
-    window: int
+class Journal(Protocol):
+    """Records an intended order before writing so an interrupted write can be resumed."""
+
+    def begin(
+        self, title: str, machine_identifier: str, order: list[str], playlist_key: str | None,
+        cover: dict[str, Any] | None = None,
+    ) -> Callable[[str], None]: ...
+
+    def finish(self) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
 class PlaylistOptions:
     filters: Sequence[tuple[str, str]] = ()
     limit: int | None = None
-    spacing: Spacing | None = None
     replace_playlist_key: str | None = None
     dedupe: DedupeMode | None = None
 
@@ -85,10 +93,27 @@ class ShuffledPlaylist:
     title: str
     track_count: int
     duplicates_skipped: int = 0
+    # For the verification receipt (see receipts.py):
+    order: tuple[str, ...] = ()
+    labels: tuple[tuple[str, str], ...] = ()  # (title, artist) per position
+    cover: dict[str, Any] | None = None
+    readback_sha256: str = ""
+    positions_checked: int = 0
 
 
 class EmptyLibraryError(ValueError):
     """No tracks matched, so there is nothing to put in a playlist."""
+
+
+class CoverageError(RuntimeError):
+    """A coverage check failed before writing (a bug guard: it should never happen)."""
+
+
+class IncompleteReadError(RuntimeError):
+    """The track list read from Plex could not be confirmed complete and duplicate-free."""
+
+
+READ_ATTEMPTS = 3
 
 
 class ReplaceRefusedError(ValueError):
@@ -112,19 +137,6 @@ def batches(items: Sequence[str], size: int) -> list[Sequence[str]]:
     if size < 1:
         raise ValueError("batch size must be at least 1")
     return [items[i : i + size] for i in range(0, len(items), size)]
-
-
-def spacing_key(track: PlexTrack, by: str) -> Hashable:
-    """Key for spacing. Tracks with unknown artist or album are never held back."""
-    if by == "album":
-        value: Hashable = track.album_key or (
-            (track.artist or "").casefold(), (track.album or "").casefold()
-        )
-        missing = not track.album_key and not track.album
-    else:
-        artist = track.track_artist or track.artist or ""
-        value, missing = artist.casefold(), not artist
-    return ("unknown", track.rating_key) if missing else value
 
 
 def find_replaceable(playlists: Sequence[PlexPlaylist], playlist_key: str) -> PlexPlaylist:
@@ -154,16 +166,45 @@ async def load_tracks(
     filters: Sequence[tuple[str, str]],
     report: ProgressCallback,
 ) -> list[PlexTrack]:
-    """Read every matching track, reporting progress every 1,000."""
-    report(Progress("loading", 0, None))
-    tracks: list[PlexTrack] = []
-    async for track in client.iter_tracks(library_key, filters):
-        tracks.append(track)
-        if len(tracks) % 1000 == 0:
-            report(Progress("loading", len(tracks), None))
-    if not tracks:
-        raise EmptyLibraryError("No tracks match")
-    return tracks
+    """Read every matching track exactly once, or fail.
+
+    The list is read page by page, so a library that changes during the read
+    (Plex scanning, tracks added or removed) could shift the pages and skip or
+    repeat tracks. To rule that out, Plex's count is taken before and after
+    the read, and the read is accepted only when both counts equal the number
+    of tracks read and no rating key appears twice. Otherwise it is retried, up
+    to ``READ_ATTEMPTS`` times, and then fails rather than shuffle an
+    incomplete list.
+    """
+    problem = ""
+    for _ in range(READ_ATTEMPTS):
+        report(Progress("loading", 0, None))
+        expected = await client.count_tracks(library_key, filters)
+        tracks: list[PlexTrack] = []
+        seen: set[str] = set()
+        repeated = 0
+        async for track in client.iter_tracks(library_key, filters):
+            if track.rating_key in seen:
+                repeated += 1
+            seen.add(track.rating_key)
+            tracks.append(track)
+            if len(tracks) % 1000 == 0:
+                report(Progress("loading", len(tracks), expected))
+        after = await client.count_tracks(library_key, filters)
+        if repeated:
+            problem = f"{repeated} tracks were listed twice"
+        elif expected != after:
+            problem = f"the track count changed from {expected:,} to {after:,} during the read"
+        elif len(tracks) != expected:
+            problem = f"Plex reported {expected:,} tracks but listed {len(tracks):,}"
+        elif not tracks:
+            raise EmptyLibraryError("No tracks match")
+        else:
+            return tracks
+    raise IncompleteReadError(
+        f"Couldn't read a complete track list from Plex after {READ_ATTEMPTS} tries: {problem}. "
+        "If Plex is scanning your library, try again when the scan finishes."
+    )
 
 
 async def write_and_verify(
@@ -175,13 +216,25 @@ async def write_and_verify(
     target: PlexPlaylist | None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     report: ProgressCallback,
+    already_written: int = 0,
+    on_playlist: Callable[[str], None] | None = None,
 ) -> ShuffledPlaylist:
-    """Write ``order`` into a new playlist (or replace ``target``'s tracks), then check it."""
+    """Write ``order`` into a new playlist (or replace ``target``'s tracks), then check it.
+
+    ``already_written`` (resuming only) says ``target`` already holds the first
+    that many keys of ``order``, so only the rest is added. ``on_playlist`` is
+    called with the playlist's key as soon as it exists, before any tracks
+    beyond the first batch are written.
+    """
     total = len(order)
-    chunks = batches(order, batch_size)
-    report(Progress("creating", 0, total))
+    if target is None and already_written:
+        raise ValueError("already_written needs a target playlist")
+    report(Progress("creating", already_written, total))
     if target is None:
+        chunks = batches(order, batch_size)
         playlist = await client.create_playlist(title, machine_identifier, chunks[0])
+        if on_playlist:
+            on_playlist(playlist.rating_key)
         try:
             await client.set_playlist_summary(playlist.rating_key, APP_MARKER)
         except PlexError:
@@ -189,9 +242,13 @@ async def write_and_verify(
         remaining = chunks[1:]
         added = len(chunks[0])
     else:
-        report(Progress("clearing", 0, total))
-        await client.clear_playlist(target.rating_key)
-        playlist, remaining, added = target, chunks, 0
+        playlist, added = target, already_written
+        if on_playlist:
+            on_playlist(playlist.rating_key)
+        if not already_written:
+            report(Progress("clearing", 0, total))
+            await client.clear_playlist(target.rating_key)
+        remaining = batches(order[already_written:], batch_size)
     report(Progress("creating", added, total))
     for chunk in remaining:
         await client.add_to_playlist(playlist.rating_key, machine_identifier, chunk)
@@ -210,7 +267,10 @@ async def write_and_verify(
             f"Plex did not store the shuffled order: {mismatch}", playlist.rating_key
         )
     report(Progress("verifying", total, total))
-    return ShuffledPlaylist(playlist.rating_key, playlist.title, total)
+    return ShuffledPlaylist(
+        playlist.rating_key, playlist.title, total, order=tuple(order),
+        readback_sha256=fingerprint(stored), positions_checked=len(stored),
+    )
 
 
 async def create_shuffled_playlist(
@@ -223,8 +283,13 @@ async def create_shuffled_playlist(
     batch_size: int = DEFAULT_BATCH_SIZE,
     randbelow: RandBelow | None = None,
     on_progress: ProgressCallback | None = None,
+    journal: Journal | None = None,
 ) -> ShuffledPlaylist:
-    """Shuffle matching tracks into a new or replaced, verified Plex playlist."""
+    """Shuffle matching tracks into a new or replaced, verified Plex playlist.
+
+    With a ``journal``, the intended order is saved before writing and removed
+    after verification, so an interrupted write can be finished later.
+    """
     options = options or PlaylistOptions()
     report = on_progress or (lambda _: None)
     if options.limit is not None and options.limit < 1:
@@ -237,20 +302,31 @@ async def create_shuffled_playlist(
         )
 
     tracks = await load_tracks(client, library_key, options.filters, report)
+    eligible = [track.rating_key for track in tracks]
     report(Progress("shuffling", 0, len(tracks)))
-    shuffled = shuffle_tracks(tracks, randbelow=randbelow)
-    del tracks
     duplicates = 0
     if options.dedupe:
-        # Keep each song's first copy in the shuffle: every copy is equally likely to be kept.
-        shuffled, duplicates = drop_duplicates(shuffled, options.dedupe)
+        # One random copy per song (or artist), then a fresh shuffle (see dedupe.py).
+        shuffled, duplicates = shuffle_unique(tracks, options.dedupe, randbelow)
+    else:
+        shuffled = shuffle_tracks(tracks, randbelow=randbelow)
+    del tracks
+    candidates = [track.rating_key for track in shuffled]
     if options.limit is not None:
         del shuffled[options.limit :]  # the first N of a uniform shuffle is a uniform sample
-    if options.spacing is not None:
-        by = options.spacing.by
-        shuffled = space_out(shuffled, lambda t: spacing_key(t, by), options.spacing.window)
     order = [track.rating_key for track in shuffled]
+    labels = tuple((t.title or "", t.track_artist or t.artist or "") for t in shuffled)
     del shuffled
+    cover = coverage(eligible, candidates, order, limit=options.limit, repeats_skipped=bool(options.dedupe))
+    del eligible, candidates
+    failed = [name for name, ok in cover["checks"].items() if ok is not True]
+    if failed:
+        raise CoverageError("Refusing to write: coverage check failed (" + ", ".join(failed) + ")")
+    on_playlist = None
+    if journal is not None:
+        on_playlist = journal.begin(
+            title, machine_identifier, order, target.rating_key if target else None, cover
+        )
     written = await write_and_verify(
         client,
         machine_identifier=machine_identifier,
@@ -259,5 +335,8 @@ async def create_shuffled_playlist(
         target=target,
         batch_size=batch_size,
         report=report,
+        on_playlist=on_playlist,
     )
-    return replace(written, duplicates_skipped=duplicates)
+    if journal is not None:
+        journal.finish()
+    return replace(written, duplicates_skipped=duplicates, labels=labels, cover=cover)
