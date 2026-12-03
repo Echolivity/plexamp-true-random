@@ -40,6 +40,8 @@ class PendingWrite:
     replacing: bool = False
     preset_id: str | None = None
     created_at: str = field(default_factory=now)
+    cover: dict[str, Any] | None = None  # coverage checks from the original shuffle
+    selection: dict[str, Any] | None = None  # library, filters, repeats, sample size
 
     def public(self) -> dict[str, Any]:
         return {
@@ -54,9 +56,11 @@ class WriteStore:
         self._records = JsonRecords(root, "unfinished")
 
     def begin(self, *, title: str, machine_identifier: str, order: list[str],
-              playlist_key: str | None, preset_id: str | None = None) -> PendingWrite:
+              playlist_key: str | None, preset_id: str | None = None,
+              cover: dict[str, Any] | None = None, selection: dict[str, Any] | None = None) -> PendingWrite:
         pending = PendingWrite(new_id(), title, machine_identifier, list(order), playlist_key,
-                               replacing=playlist_key is not None, preset_id=preset_id)
+                               replacing=playlist_key is not None, preset_id=preset_id,
+                               cover=cover, selection=selection)
         self.save(pending)
         return pending
 
@@ -76,15 +80,16 @@ class WriteStore:
 class WriteJournal:
     """Journal for one ``create_shuffled_playlist`` call (see ``playlist.Journal``)."""
 
-    def __init__(self, store: WriteStore, preset_id: str | None = None) -> None:
-        self.store, self.preset_id = store, preset_id
+    def __init__(self, store: WriteStore, preset_id: str | None = None,
+                 selection: dict[str, Any] | None = None) -> None:
+        self.store, self.preset_id, self.selection = store, preset_id, selection
         self.pending: PendingWrite | None = None
 
     def begin(self, title: str, machine_identifier: str, order: list[str],
-              playlist_key: str | None) -> Callable[[str], None]:
+              playlist_key: str | None, cover: dict[str, Any] | None = None) -> Callable[[str], None]:
         pending = self.pending = self.store.begin(
             title=title, machine_identifier=machine_identifier, order=order,
-            playlist_key=playlist_key, preset_id=self.preset_id,
+            playlist_key=playlist_key, preset_id=self.preset_id, cover=cover, selection=self.selection,
         )
 
         def remember(key: str) -> None:

@@ -11,11 +11,12 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Protocol
+from typing import Any, Protocol
 
 from .dedupe import DedupeMode, shuffle_unique
 from .plex.client import PlexError, PlexPlaylist, PlexTrack
 from .randomizer import RandBelow, shuffle_tracks
+from .receipts import coverage, fingerprint
 
 DEFAULT_BATCH_SIZE = 200
 """Rating keys per request. Keys travel in the request URL, so batches keep
@@ -61,7 +62,8 @@ class Journal(Protocol):
     """Records an intended order before writing so an interrupted write can be resumed."""
 
     def begin(
-        self, title: str, machine_identifier: str, order: list[str], playlist_key: str | None
+        self, title: str, machine_identifier: str, order: list[str], playlist_key: str | None,
+        cover: dict[str, Any] | None = None,
     ) -> Callable[[str], None]: ...
 
     def finish(self) -> None: ...
@@ -91,10 +93,20 @@ class ShuffledPlaylist:
     title: str
     track_count: int
     duplicates_skipped: int = 0
+    # For the verification receipt (see receipts.py):
+    order: tuple[str, ...] = ()
+    labels: tuple[tuple[str, str], ...] = ()  # (title, artist) per position
+    cover: dict[str, Any] | None = None
+    readback_sha256: str = ""
+    positions_checked: int = 0
 
 
 class EmptyLibraryError(ValueError):
     """No tracks matched, so there is nothing to put in a playlist."""
+
+
+class CoverageError(RuntimeError):
+    """A coverage check failed before writing (a bug guard: it should never happen)."""
 
 
 class IncompleteReadError(RuntimeError):
@@ -255,7 +267,10 @@ async def write_and_verify(
             f"Plex did not store the shuffled order: {mismatch}", playlist.rating_key
         )
     report(Progress("verifying", total, total))
-    return ShuffledPlaylist(playlist.rating_key, playlist.title, total)
+    return ShuffledPlaylist(
+        playlist.rating_key, playlist.title, total, order=tuple(order),
+        readback_sha256=fingerprint(stored), positions_checked=len(stored),
+    )
 
 
 async def create_shuffled_playlist(
@@ -287,6 +302,7 @@ async def create_shuffled_playlist(
         )
 
     tracks = await load_tracks(client, library_key, options.filters, report)
+    eligible = [track.rating_key for track in tracks]
     report(Progress("shuffling", 0, len(tracks)))
     duplicates = 0
     if options.dedupe:
@@ -295,13 +311,22 @@ async def create_shuffled_playlist(
     else:
         shuffled = shuffle_tracks(tracks, randbelow=randbelow)
     del tracks
+    candidates = [track.rating_key for track in shuffled]
     if options.limit is not None:
         del shuffled[options.limit :]  # the first N of a uniform shuffle is a uniform sample
     order = [track.rating_key for track in shuffled]
+    labels = tuple((t.title or "", t.track_artist or t.artist or "") for t in shuffled)
     del shuffled
+    cover = coverage(eligible, candidates, order, limit=options.limit, repeats_skipped=bool(options.dedupe))
+    del eligible, candidates
+    failed = [name for name, ok in cover["checks"].items() if ok is not True]
+    if failed:
+        raise CoverageError("Refusing to write: coverage check failed (" + ", ".join(failed) + ")")
     on_playlist = None
     if journal is not None:
-        on_playlist = journal.begin(title, machine_identifier, order, target.rating_key if target else None)
+        on_playlist = journal.begin(
+            title, machine_identifier, order, target.rating_key if target else None, cover
+        )
     written = await write_and_verify(
         client,
         machine_identifier=machine_identifier,
@@ -314,4 +339,4 @@ async def create_shuffled_playlist(
     )
     if journal is not None:
         journal.finish()
-    return replace(written, duplicates_skipped=duplicates)
+    return replace(written, duplicates_skipped=duplicates, labels=labels, cover=cover)

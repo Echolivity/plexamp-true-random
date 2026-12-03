@@ -14,3 +14,10 @@ def isolated_records(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_cycles", CycleStore(tmp_path))
     monkeypatch.setattr(main, "_presets", PresetStore(tmp_path))
     monkeypatch.setattr(main, "_writes", WriteStore(tmp_path))
+
+
+@pytest.fixture(autouse=True)
+def isolated_receipts(monkeypatch, tmp_path):
+    from plexamp_true_random.receipts import ReceiptStore
+
+    monkeypatch.setattr(main, "_receipts", ReceiptStore(tmp_path))

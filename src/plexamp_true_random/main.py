@@ -12,10 +12,11 @@ from datetime import date
 from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Path, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import receipts
 from .cycle import (
     MAX_CYCLE_SIZE,
     CycleStore,
@@ -35,6 +36,7 @@ from .phone import (
 )
 from .playlist import (
     APP_MARKER,
+    CoverageError,
     EmptyLibraryError,
     IncompleteReadError,
     PlaylistOptions,
@@ -43,10 +45,11 @@ from .playlist import (
     create_shuffled_playlist,
 )
 from .plex.auth import PlexDeviceKey, PlexPin, PlexPinClient
-from .plex.client import PlexClient, PlexError
+from .plex.client import PlexClient, PlexError, PlexNotFoundError
 from .plex.discovery import PlexServerResource, discover_servers, rank_connections
 from .plex.filters import FilterError, FilterSchema, compile_filters
 from .presets import PresetStore, new_preset, record_run, run_preset
+from .receipts import ReceiptStore
 from .secure_store import WindowsCredentialStore
 from .writes import WriteJournal, WriteStore, resume_write
 
@@ -240,7 +243,10 @@ class _PlaylistJob:
     skipped: int = 0
     preset_id: str | None = None
     duplicates_skipped: int = 0
-    kind: str = "playlist"  # playlist | cycle | resume
+    kind: str = "playlist"  # playlist | cycle | resume | recheck
+    receipt_id: str | None = None
+    check_ok: bool | None = None
+    check_message: str | None = None
     task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
@@ -251,6 +257,28 @@ _jobs: dict[str, _PlaylistJob] = {}
 _cycles = CycleStore(default_data_dir())
 _presets = PresetStore(default_data_dir())
 _writes = WriteStore(default_data_dir())
+_receipts = ReceiptStore(default_data_dir())
+
+
+def _selection(library_key: str, tree: dict[str, Any] | None, dedupe: str | None,
+               limit: int | None, description: str) -> dict[str, Any]:
+    return {"library_key": library_key, "filters": tree if tree and tree.get("rules") else None,
+            "repeats": dedupe, "sample_size": limit, "description": description}
+
+
+def _save_receipt(job: _PlaylistJob, made: Any, *, machine_identifier: str, kind: str,
+                  selection: dict[str, Any] | None, cover: dict[str, Any] | None = None) -> None:
+    """Record a verified playlist. A receipt that can't be saved doesn't undo the playlist."""
+    receipt = receipts.build(
+        title=made.title, playlist_key=made.playlist_key, machine_identifier=machine_identifier,
+        library_key=(selection or {}).get("library_key"), kind=kind, selection=selection or {},
+        cover=cover if cover is not None else made.cover, order=made.order,
+        readback_sha256=made.readback_sha256, positions_checked=made.positions_checked, labels=made.labels,
+    )
+    try:
+        job.receipt_id = _receipts.save(receipt).id
+    except OSError:
+        job.receipt_id = None
 
 _WRITING_STAGES = {"clearing", "creating", "verifying"}
 
@@ -357,6 +385,8 @@ async def _run_job(
         job.error = "No tracks match these filters." if filtered else "This library has no tracks."
     except KeyError:
         job.status, job.error = "failed", "That cycle no longer exists on this PC."
+    except CoverageError as exc:
+        job.status, job.error = "failed", str(exc) + ". Nothing was changed in Plex."
     except IncompleteReadError as exc:
         job.status, job.error = "failed", str(exc) + " Nothing was changed in Plex."
     except (PlexError, ValueError) as exc:
@@ -418,6 +448,8 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
             )
             _record_cycle(job, result)
             return
+        selection = _selection(request.library_key, request.filters, request.dedupe, request.limit,
+                               request.description.strip())
         options = PlaylistOptions(
             filters=filters,
             limit=request.limit,
@@ -426,8 +458,11 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
         )
         made = await create_shuffled_playlist(
             client, machine_identifier=mid, library_key=request.library_key,
-            title=title, options=options, on_progress=progress, journal=WriteJournal(_writes),
+            title=title, options=options, on_progress=progress,
+            journal=WriteJournal(_writes, selection=selection),
         )
+        _save_receipt(job, made, machine_identifier=mid, kind="sample" if request.limit else "full",
+                      selection=selection)
         job.playlist_key, job.track_count = made.playlist_key, made.track_count
         job.title, job.replaced = made.title, bool(request.replace_playlist_key)
         job.duplicates_skipped = made.duplicates_skipped
@@ -476,6 +511,8 @@ async def resume_unfinished(write_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}
     async def finish(client: PlexClient, progress: Callable[[Progress], None]) -> None:
         done, made = await resume_write(client, _writes, write_id, on_progress=progress)
         job.playlist_key, job.track_count, job.title = made.playlist_key, made.track_count, made.title
+        _save_receipt(job, made, machine_identifier=done.machine_identifier, kind="resumed",
+                      selection=done.selection, cover=done.cover)
         if done.preset_id:
             try:
                 record_run(_presets, _presets.load(done.preset_id), made)
@@ -494,6 +531,58 @@ def forget_unfinished(write_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$")]) 
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="That unfinished playlist is no longer listed") from exc
     return {"removed": True}
+
+
+ReceiptId = Annotated[str, Path(pattern=r"^[0-9a-f]{8}$")]
+
+
+@app.get("/api/receipts")
+def list_receipts() -> list[dict[str, Any]]:
+    """The newest verification receipts, without their track lists."""
+    return [summary.__dict__ for summary in _receipts.list()]
+
+
+def _receipt(receipt_id: str) -> dict[str, Any]:
+    try:
+        return _receipts.load(receipt_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="That receipt is no longer kept on this PC") from exc
+
+
+@app.get("/api/receipts/{receipt_id}")
+def download_receipt(receipt_id: ReceiptId) -> FileResponse:
+    try:
+        path = _receipts.path(receipt_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="That receipt is no longer kept on this PC") from exc
+    return FileResponse(path, media_type="application/json", filename=f"receipt-{receipt_id}.json")
+
+
+@app.get("/api/receipts/{receipt_id}/csv")
+def download_receipt_csv(receipt_id: ReceiptId) -> Response:
+    text = receipts.csv_text(_receipt(receipt_id))
+    return Response("\ufeff" + text, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="playlist-order-{receipt_id}.csv"'})
+
+
+@app.post("/api/receipts/{receipt_id}/recheck", status_code=202)
+async def recheck_receipt(receipt_id: ReceiptId) -> dict[str, Any]:
+    """Read the playlist back from Plex now and compare it with its receipt. Changes nothing."""
+    _ensure_idle()
+    receipt = _receipt(receipt_id)
+    server, token = _server_and_token(receipt["playlist"]["server"])
+    job = _PlaylistJob(job_id=secrets.token_urlsafe(8), title=receipt["playlist"]["title"],
+                       kind="recheck", receipt_id=receipt_id, playlist_key=receipt["playlist"]["key"])
+
+    async def check(client: PlexClient, progress: Callable[[Progress], None]) -> None:
+        progress(Progress("verifying", 0, len(receipt["order"])))
+        try:
+            job.check_ok, job.check_message = await receipts.recheck(client, receipt)
+        except PlexNotFoundError:
+            job.check_ok, job.check_message = False, "The playlist no longer exists in Plex."
+
+    _start_job(job, server, token, check, filtered=False)
+    return job.public()
 
 
 @app.get("/api/presets")
@@ -516,8 +605,12 @@ async def refresh_preset(preset_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$"
         async def filters() -> list[tuple[str, str]]:
             return await _compiled_filters(client, preset.machine_identifier, preset.library_key, preset.filters)
 
+        selection = _selection(preset.library_key, preset.filters, preset.dedupe, preset.limit,
+                               preset.description)
         saved, made = await run_preset(client, _presets, preset_id, filters=filters, on_progress=progress,
-                                       journal=WriteJournal(_writes, preset_id))
+                                       journal=WriteJournal(_writes, preset_id, selection))
+        _save_receipt(job, made, machine_identifier=preset.machine_identifier,
+                      kind="sample" if preset.limit else "full", selection=selection)
         job.playlist_key, job.track_count, job.title = made.playlist_key, made.track_count, made.title
         job.replaced = saved.playlist_key == preset.playlist_key
         job.duplicates_skipped = made.duplicates_skipped
@@ -823,6 +916,7 @@ document.documentElement.dataset.themeChoice=(t==='light'||t==='dark')?t:'auto'}
   <div id="unfinished" class="cycles" hidden></div>
   <div id="presets" class="cycles" hidden></div>
   <div id="cycles" class="cycles" hidden></div>
+  <div id="receipts" class="cycles" hidden></div>
   <div id="servers" class="empty">Your available Plex servers will appear here after connecting.</div>
 </section>
 </div>
@@ -908,6 +1002,8 @@ async function watchJob(id,bar,msg){
     const j=await api('/api/plex/playlists/jobs/'+encodeURIComponent(id));
     if(j.status==='done'){
       bar.hidden=true;msg.className='job ok';
+      if(j.kind==='recheck'){msg.className=j.check_ok?'job ok':'job error';msg.textContent=j.check_message;return true}
+      if(j.receipt_id)loadReceipts();
       if(j.cycle_id){
         msg.textContent='Filled “'+j.title+'” with '+fmt(j.track_count)+' tracks in verified order. Cycle '+j.cycle_number+': '+
           fmt(j.cycle_position)+' of '+fmt(j.cycle_total)+' tracks used.'+(j.skipped?' Skipped '+fmt(j.skipped)+' deleted tracks.':'');
@@ -918,7 +1014,7 @@ async function watchJob(id,bar,msg){
       }else{
         msg.textContent=(j.replaced?'Replaced the tracks in “':'Created “')+j.title+'” with '+fmt(j.track_count)+
           ' tracks in verified random order.'+(j.duplicates_skipped?' Left out '+fmt(j.duplicates_skipped)+' repeats.':'')+
-          ' Find it under Playlists in Plexamp.';
+          ' Find it under Playlists in Plexamp.'+(j.receipt_id?' Its verification receipt is under Receipts.':'');
         if(j.preset_id)loadPresets(j.preset_id,msg.textContent);
       }
       return true;
@@ -944,6 +1040,36 @@ async function runJob(start,bar,msg,stop){
   try{const job=await start();id=job.job_id;return await watchJob(id,bar,msg)}
   catch(e){bar.hidden=true;msg.className='job error';msg.textContent=e.message;return false}
   finally{lockControls(false);stop.hidden=true}
+}
+let showAllReceipts=false;
+async function loadReceipts(){
+  const box=$('#receipts');let list=[];
+  try{list=await api('/api/receipts')}catch{return}
+  box.replaceChildren();box.hidden=!list.length;
+  if(!list.length)return;
+  box.append(el('p','section-title','Receipts'),
+    el('p','note','A receipt is saved for every verified playlist: what was eligible, the checks that passed, fingerprints and the full order. Check again reads the playlist from Plex now and compares it with the receipt; it changes nothing.'));
+  const kinds={full:'every matching track',sample:'random sample',resumed:'finished after an interruption'};
+  (showAllReceipts?list:list.slice(0,5)).forEach(r=>{
+    const row=el('div','cycle'),head=el('div','cycle-head'),info=el('div');
+    info.append(el('strong',null,r.title),
+      el('p','cycle-meta',new Date(r.created_at).toLocaleString()+' · '+fmt(r.track_count)+' tracks · '+(kinds[r.kind]||r.kind)),
+      el('p','cycle-meta',r.all_checks_passed?'✓ All checks passed':'✗ A check failed: see the receipt'));
+    const acts=el('div','cycle-acts');
+    const again=el('button','secondary small','Check again');again.type='button';again.dataset.lock='';
+    const stop=el('button','ghost small','Stop');stop.type='button';stop.hidden=true;
+    const json=el('a','ghost small button','Receipt');json.href='/api/receipts/'+encodeURIComponent(r.id);json.download='';
+    const csv=el('a','ghost small button','Order (CSV)');csv.href='/api/receipts/'+encodeURIComponent(r.id)+'/csv';
+    acts.append(again,stop,json,csv);head.append(info,acts);
+    const bar=el('progress');bar.hidden=true;
+    const msg=el('p','job');msg.setAttribute('aria-live','polite');
+    again.onclick=()=>runJob(()=>api('/api/receipts/'+encodeURIComponent(r.id)+'/recheck',{method:'POST'}),bar,msg,stop);
+    row.append(head,bar,msg);box.append(row);
+  });
+  if(list.length>5){
+    const more=el('button','ghost small',showAllReceipts?'Show fewer':'Show all '+list.length);more.type='button';
+    more.onclick=()=>{showAllReceipts=!showAllReceipts;loadReceipts()};box.append(more);
+  }
 }
 async function loadUnfinished(flashText){
   const box=$('#unfinished');let list=[];
@@ -1279,7 +1405,7 @@ async function reattachJob(){
 async function loadServers(){
   try{
     const d=await api('/api/plex/servers');
-    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[]);loadUnfinished();loadPresets();loadCycles();reattachJob()}
+    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[]);loadUnfinished();loadPresets();loadCycles();loadReceipts();reattachJob()}
     else{setConnected(false);say('Sign in with your Plex account to continue.')}
   }catch(e){say('Couldn’t load your saved Plex sign-in: '+e.message,'error')}
 }

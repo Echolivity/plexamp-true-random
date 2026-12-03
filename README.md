@@ -8,7 +8,7 @@ A Windows-first companion application for creating genuinely randomized, ordered
 
 ## Status
 
-Checked on 3 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (185 tests) running against a simulated Plex server.
+Checked on 3 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (199 tests) running against a simulated Plex server.
 
 **Verified on a real Plex server**
 - Plex sign-in, server discovery and library listing.
@@ -25,6 +25,7 @@ Checked on 3 December 2026. "Real server" means a Windows 10 PC with one Plex Me
 - Stopping a running job.
 - Complete-read check (count and duplicate check, with retries).
 - Finishing unfinished playlists.
+- Verification receipts, re-checking and the standalone checker.
 - Rolling cycles.
 - Presets.
 - Skipping duplicate songs and one song per artist.
@@ -50,6 +51,28 @@ This is a companion application, not a Plexamp modification or a replacement for
 6. Play it in Plexamp.
 
 A running job can be stopped at any time. The message says exactly what was changed in Plex.
+
+## Verification receipts
+
+*Tested in simulation only.*
+
+Every playlist that is written and verified gets a receipt, kept in `%APPDATA%\PlexampTrueRandom\receipts` (the newest 30; no tokens). It records:
+
+- **What was eligible:** the library, filters, which repeats were skipped and the sample size, with counts of eligible tracks, candidates (after skipping repeats) and tracks in the playlist.
+- **Checks, computed from the data, not assumed:** no track listed twice by Plex; every eligible track is a candidate (unless repeats were skipped); no track twice in the playlist; for a full shuffle, every candidate exactly once; for a sample, the right number, all drawn from the candidates; every position read back from Plex matches. If any check before writing fails, nothing is written.
+- **Randomness:** Fisher–Yates using `secrets.randbelow`.
+- **Fingerprints:** SHA-256 of the rating keys as UTF-8, joined with a newline (no trailing newline). The eligible and candidate fingerprints use the keys in ascending numeric order; the order and read-back fingerprints use playlist order.
+- **The full order,** with titles and artists.
+
+Under **Receipts** on the app page:
+
+- **Check again** reads the playlist from Plex now and compares every position with the receipt, so you can see whether it has changed since. It changes nothing.
+- **Receipt** downloads the JSON file.
+- **Order (CSV)** downloads position, rating key, title and artist.
+
+To check a receipt without the app, run `python tools/verify_receipt.py receipt-xxxxxxxx.json`. It uses only Python's standard library, recomputes the fingerprints from the track list, and checks for duplicates and matching counts.
+
+Rolling cycle batches are verified the same way but don't get receipts yet.
 
 ## Unfinished playlists
 
