@@ -74,6 +74,9 @@ class FakePlexServer:
     requests: list[httpx.Request] = field(default_factory=list)
     reorder_on_read: bool = False
     drop_on_read: int = 0
+    fail_put_after: int | None = None  # answer 500 to item PUTs after this many succeed
+    on_library_page: Any = None  # called with the page start before each library page is served
+    _puts: int = 0
     _next_key: int = 9000
 
     def transport(self) -> httpx.MockTransport:
@@ -128,6 +131,9 @@ class FakePlexServer:
         matching = [t for t in tracks if self._matches(t, items)] if has_filters else tracks
         start = int(params["X-Plex-Container-Start"])
         size = int(params["X-Plex-Container-Size"])
+        if size and self.on_library_page:
+            self.on_library_page(start)
+            matching = [t for t in self.all_tracks() if self._matches(t, items)] if has_filters else self.all_tracks()
         body = "".join(
             f"<Track ratingKey={quoteattr(t.key)} grandparentTitle={quoteattr(t.artist)} "
             f"parentTitle={quoteattr(t.album)}"
@@ -168,6 +174,9 @@ class FakePlexServer:
             items.clear()
             return self._xml("<MediaContainer/>")
         if method == "PUT":
+            if self.fail_put_after is not None and self._puts >= self.fail_put_after:
+                return httpx.Response(500)
+            self._puts += 1
             items.extend(self._keys_from_uri(params["uri"]))
             return self._xml("<MediaContainer/>")
         stored = list(items)

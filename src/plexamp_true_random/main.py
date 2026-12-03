@@ -36,6 +36,7 @@ from .phone import (
 from .playlist import (
     APP_MARKER,
     EmptyLibraryError,
+    IncompleteReadError,
     PlaylistOptions,
     PlaylistVerificationError,
     Progress,
@@ -47,6 +48,7 @@ from .plex.discovery import PlexServerResource, discover_servers, rank_connectio
 from .plex.filters import FilterError, FilterSchema, compile_filters
 from .presets import PresetStore, new_preset, record_run, run_preset
 from .secure_store import WindowsCredentialStore
+from .writes import WriteJournal, WriteStore, resume_write
 
 
 @contextlib.asynccontextmanager
@@ -238,6 +240,7 @@ class _PlaylistJob:
     skipped: int = 0
     preset_id: str | None = None
     duplicates_skipped: int = 0
+    kind: str = "playlist"  # playlist | cycle | resume
     task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
@@ -247,6 +250,20 @@ class _PlaylistJob:
 _jobs: dict[str, _PlaylistJob] = {}
 _cycles = CycleStore(default_data_dir())
 _presets = PresetStore(default_data_dir())
+_writes = WriteStore(default_data_dir())
+
+_WRITING_STAGES = {"clearing", "creating", "verifying"}
+
+
+def _unfinished_note(job: _PlaylistJob) -> str:
+    """What a stop or failure left behind in Plex, in plain words."""
+    if job.stage not in _WRITING_STAGES:
+        return " Nothing was changed in Plex."
+    if job.kind == "cycle":
+        return " The cycle didn't move on: press Next on it to write this batch again."
+    written = f"{job.done:,} of {job.total:,}" if job.total else "some"
+    return (f" The playlist is unfinished ({written} tracks written)."
+            " Finish it under Unfinished playlists, or remove the playlist in Plex.")
 
 
 class PlaylistRequest(BaseModel):
@@ -328,19 +345,22 @@ async def _run_job(
             await work(client, on_progress)
         job.status, job.stage = "done", "done"
     except asyncio.CancelledError:
+        job.error = "Stopped." + _unfinished_note(job)  # before the stage is overwritten
         job.status, job.stage = "cancelled", "cancelled"
-        job.error = "Stopped. Anything already written stays in Plex; nothing was deleted."
         raise
     except PlaylistVerificationError as exc:
         job.playlist_key = exc.playlist_key
-        job.status, job.error = "failed", f"{exc} The playlist was left in Plex for you to check."
+        job.status = "failed"
+        job.error = f"{exc}." + ("" if job.kind == "cycle" else " Try again under Unfinished playlists.")
     except EmptyLibraryError:
         job.status = "failed"
         job.error = "No tracks match these filters." if filtered else "This library has no tracks."
     except KeyError:
         job.status, job.error = "failed", "That cycle no longer exists on this PC."
+    except IncompleteReadError as exc:
+        job.status, job.error = "failed", str(exc) + " Nothing was changed in Plex."
     except (PlexError, ValueError) as exc:
-        job.status, job.error = "failed", str(exc)
+        job.status, job.error = "failed", str(exc).rstrip(".") + "." + _unfinished_note(job)
     except Exception as exc:  # noqa: BLE001 - report any failure to the page instead of hanging
         job.status, job.error = "failed", f"Unexpected error ({type(exc).__name__})"
 
@@ -389,6 +409,7 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
     async def make_playlist(client: PlexClient, progress: Callable[[Progress], None]) -> None:
         filters = await _compiled_filters(client, mid, request.library_key, request.filters)
         if request.cycle_size:
+            job.kind = "cycle"
             result = await start_cycle(
                 client, _cycles, machine_identifier=mid, library_key=request.library_key,
                 title=title, chunk_size=request.cycle_size, filters=filters,
@@ -405,7 +426,7 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
         )
         made = await create_shuffled_playlist(
             client, machine_identifier=mid, library_key=request.library_key,
-            title=title, options=options, on_progress=progress,
+            title=title, options=options, on_progress=progress, journal=WriteJournal(_writes),
         )
         job.playlist_key, job.track_count = made.playlist_key, made.track_count
         job.title, job.replaced = made.title, bool(request.replace_playlist_key)
@@ -434,6 +455,47 @@ async def cancel_playlist_job(job_id: str) -> dict[str, Any]:
     return job.public()
 
 
+@app.get("/api/unfinished")
+def list_unfinished() -> list[dict[str, Any]]:
+    """Playlist writes that were interrupted and can be finished."""
+    return [pending.public() for pending in _writes.list()]
+
+
+@app.post("/api/unfinished/{write_id}/resume", status_code=202)
+async def resume_unfinished(write_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$")]) -> dict[str, Any]:
+    """Finish writing an interrupted playlist in its intended order, then verify it."""
+    _ensure_idle()
+    try:
+        pending = _writes.load(write_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="That unfinished playlist is no longer listed") from exc
+    server, token = _server_and_token(pending.machine_identifier)
+    job = _PlaylistJob(job_id=secrets.token_urlsafe(8), title=pending.title,
+                       replaced=pending.replacing, preset_id=pending.preset_id, kind="resume")
+
+    async def finish(client: PlexClient, progress: Callable[[Progress], None]) -> None:
+        done, made = await resume_write(client, _writes, write_id, on_progress=progress)
+        job.playlist_key, job.track_count, job.title = made.playlist_key, made.track_count, made.title
+        if done.preset_id:
+            try:
+                record_run(_presets, _presets.load(done.preset_id), made)
+            except KeyError:
+                pass  # the preset was removed meanwhile; the playlist is still finished
+
+    _start_job(job, server, token, finish, filtered=False)
+    return job.public()
+
+
+@app.delete("/api/unfinished/{write_id}")
+def forget_unfinished(write_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$")]) -> dict[str, bool]:
+    """Stop listing an unfinished playlist. Nothing in Plex is changed."""
+    try:
+        _writes.finish(write_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="That unfinished playlist is no longer listed") from exc
+    return {"removed": True}
+
+
 @app.get("/api/presets")
 def list_presets() -> list[dict[str, Any]]:
     return [preset.public() for preset in _presets.list()]
@@ -454,7 +516,8 @@ async def refresh_preset(preset_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$"
         async def filters() -> list[tuple[str, str]]:
             return await _compiled_filters(client, preset.machine_identifier, preset.library_key, preset.filters)
 
-        saved, made = await run_preset(client, _presets, preset_id, filters=filters, on_progress=progress)
+        saved, made = await run_preset(client, _presets, preset_id, filters=filters, on_progress=progress,
+                                       journal=WriteJournal(_writes, preset_id))
         job.playlist_key, job.track_count, job.title = made.playlist_key, made.track_count, made.title
         job.replaced = saved.playlist_key == preset.playlist_key
         job.duplicates_skipped = made.duplicates_skipped
@@ -487,7 +550,7 @@ async def next_cycle_batch(cycle_id: Annotated[str, Path(pattern=r"^[0-9a-f]{8}$
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="That cycle no longer exists on this PC") from exc
     server, token = _server_and_token(cycle.machine_identifier)
-    job = _PlaylistJob(job_id=secrets.token_urlsafe(8), title=cycle.title, replaced=True)
+    job = _PlaylistJob(job_id=secrets.token_urlsafe(8), title=cycle.title, replaced=True, kind="cycle")
 
     async def next_batch(client: PlexClient, progress: Callable[[Progress], None]) -> None:
         async def filters() -> list[tuple[str, str]]:
@@ -757,6 +820,7 @@ document.documentElement.dataset.themeChoice=(t==='light'||t==='dark')?t:'auto'}
   <div class="panel-head"><div><div class="panel-kicker">02 / Your collection</div><h2 id="h-servers">Choose a library</h2></div><button id="refresh" class="ghost" hidden>Refresh ↻</button></div>
   <p class="panel-desc">Select a Plex server, find your music library, and create its randomized playlist.</p>
   <div id="activejob" class="activejob" hidden aria-live="polite"><strong id="activejob-title"></strong><progress id="activejob-bar"></progress><p id="activejob-msg" class="job"></p><button id="activejob-stop" class="ghost small" type="button" hidden>Stop</button></div>
+  <div id="unfinished" class="cycles" hidden></div>
   <div id="presets" class="cycles" hidden></div>
   <div id="cycles" class="cycles" hidden></div>
   <div id="servers" class="empty">Your available Plex servers will appear here after connecting.</div>
@@ -835,7 +899,7 @@ function lockControls(on){
 }
 function describeJob(j){
   const label=STAGES[j.stage]||j.stage;
-  if(j.stage==='loading'&&j.done)return label+'… '+fmt(j.done)+' so far';
+  if(j.stage==='loading'&&j.done)return label+'… '+fmt(j.done)+(j.total?' of '+fmt(j.total):' so far');
   if((j.stage==='creating'||j.stage==='verifying')&&j.total)return label+'… '+fmt(j.done)+' of '+fmt(j.total);
   return label+'…';
 }
@@ -848,6 +912,9 @@ async function watchJob(id,bar,msg){
         msg.textContent='Filled “'+j.title+'” with '+fmt(j.track_count)+' tracks in verified order. Cycle '+j.cycle_number+': '+
           fmt(j.cycle_position)+' of '+fmt(j.cycle_total)+' tracks used.'+(j.skipped?' Skipped '+fmt(j.skipped)+' deleted tracks.':'');
         loadCycles(j.cycle_id,msg.textContent);  // the list redraws, so pass the message on
+      }else if(j.kind==='resume'){
+        msg.textContent='Finished “'+j.title+'”: '+fmt(j.track_count)+' tracks in verified random order. Find it under Playlists in Plexamp.';
+        loadUnfinished(msg.textContent);if(j.preset_id)loadPresets();
       }else{
         msg.textContent=(j.replaced?'Replaced the tracks in “':'Created “')+j.title+'” with '+fmt(j.track_count)+
           ' tracks in verified random order.'+(j.duplicates_skipped?' Left out '+fmt(j.duplicates_skipped)+' repeats.':'')+
@@ -856,8 +923,8 @@ async function watchJob(id,bar,msg){
       }
       return true;
     }
-    if(j.status==='cancelled'){bar.hidden=true;msg.className='job';msg.textContent=j.error||'Stopped.';return false}
-    if(j.status==='failed'){bar.hidden=true;msg.className='job error';msg.textContent=j.error||'Playlist creation failed.';return}
+    if(j.status==='cancelled'){bar.hidden=true;msg.className='job';msg.textContent=j.error||'Stopped.';loadUnfinished();return false}
+    if(j.status==='failed'){bar.hidden=true;msg.className='job error';msg.textContent=j.error||'Playlist creation failed.';loadUnfinished();return}
     msg.textContent=describeJob(j);
     if((j.stage==='creating'||j.stage==='verifying')&&j.total){bar.max=j.total;bar.value=j.done}else{bar.removeAttribute('value')}
     await sleep(1000);
@@ -877,6 +944,33 @@ async function runJob(start,bar,msg,stop){
   try{const job=await start();id=job.job_id;return await watchJob(id,bar,msg)}
   catch(e){bar.hidden=true;msg.className='job error';msg.textContent=e.message;return false}
   finally{lockControls(false);stop.hidden=true}
+}
+async function loadUnfinished(flashText){
+  const box=$('#unfinished');let list=[];
+  try{list=await api('/api/unfinished')}catch{return}
+  box.replaceChildren();box.hidden=!list.length&&!flashText;
+  if(box.hidden)return;
+  box.append(el('p','section-title','Unfinished playlists'));
+  if(flashText)box.append(el('p','job ok',flashText));
+  if(list.length)box.append(el('p','note','These were interrupted before every track was written. Finish writes the rest in the same shuffled order, then checks every position.'));
+  list.forEach(w=>{
+    const row=el('div','cycle'),head=el('div','cycle-head'),info=el('div');
+    info.append(el('strong',null,w.title),el('p','cycle-meta',fmt(w.track_count)+' tracks'+(w.replacing?' · replacing an existing playlist':'')+
+      ' · started '+new Date(w.created_at).toLocaleString()));
+    const acts=el('div','cycle-acts');
+    const run=el('button','secondary small','Finish');run.type='button';run.dataset.lock='';
+    const stop=el('button','ghost small','Stop');stop.type='button';stop.hidden=true;
+    const forget=el('button','ghost small','Forget');forget.type='button';forget.dataset.lock='';
+    acts.append(run,stop,forget);head.append(info,acts);
+    const bar=el('progress');bar.hidden=true;
+    const msg=el('p','job');msg.setAttribute('aria-live','polite');
+    run.onclick=()=>runJob(()=>api('/api/unfinished/'+encodeURIComponent(w.id)+'/resume',{method:'POST'}),bar,msg,stop);
+    forget.onclick=async()=>{
+      if(!confirm('Stop listing “'+w.title+'”? Whatever was written stays in Plex as it is.'))return;
+      try{await api('/api/unfinished/'+encodeURIComponent(w.id),{method:'DELETE'});loadUnfinished()}catch(e){msg.className='job error';msg.textContent=e.message}
+    };
+    row.append(head,bar,msg);box.append(row);
+  });
 }
 async function loadPresets(flashId,flashText){
   const box=$('#presets');let list=[];
@@ -1185,7 +1279,7 @@ async function reattachJob(){
 async function loadServers(){
   try{
     const d=await api('/api/plex/servers');
-    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[]);loadPresets();loadCycles();reattachJob()}
+    if(d.connected){setConnected(true);say('Plex account connected.','ok');renderServers(d.servers||[]);loadUnfinished();loadPresets();loadCycles();reattachJob()}
     else{setConnected(false);say('Sign in with your Plex account to continue.')}
   }catch(e){say('Couldn’t load your saved Plex sign-in: '+e.message,'error')}
 }

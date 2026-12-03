@@ -8,7 +8,7 @@ A Windows-first companion application for creating genuinely randomized, ordered
 
 ## Status
 
-Checked on 3 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (169 tests) running against a simulated Plex server.
+Checked on 3 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (185 tests) running against a simulated Plex server.
 
 **Verified on a real Plex server**
 - Plex sign-in, server discovery and library listing.
@@ -23,6 +23,8 @@ Checked on 3 December 2026. "Real server" means a Windows 10 PC with one Plex Me
 - Creating playlists from a paired phone.
 - Reconnecting to a running job after a page reload.
 - Stopping a running job.
+- Complete-read check (count and duplicate check, with retries).
+- Finishing unfinished playlists.
 - Rolling cycles.
 - Presets.
 - Skipping duplicate songs and one song per artist.
@@ -41,13 +43,24 @@ This is a companion application, not a Plexamp modification or a replacement for
 ## How it works
 
 1. Sign in with Plex's own PIN page and find your servers and music libraries.
-2. Read every track in the library, or only those matching your filters, with bounded pagination.
+2. Read every track in the library, or only those matching your filters, page by page. The read is accepted only if Plex's track count before and after matches the number of tracks read and no track appears twice; otherwise it is retried, up to three times, and then stopped with an error. This catches a library that changes mid-read (for example while Plex is scanning), which could otherwise skip or repeat tracks.
 3. Shuffle with Fisher–Yates, using `secrets.randbelow` for unbiased random numbers. Optionally skip repeats (duplicate songs, or all but one song per artist) and keep a random sample. Every option keeps the order fully random.
-4. Write an ordinary Plex audio playlist in that order, 200 tracks per request, or replace the tracks of one this app made.
-5. Read the playlist back and check that every position matches; if not, report it and leave the playlist for you to inspect.
+4. Save the intended order on this PC, then write an ordinary Plex audio playlist in that order, 200 tracks per request, or replace the tracks of one this app made.
+5. Read the playlist back and check that every position matches. Only then is the saved order removed. If anything doesn't match, it's reported and the playlist is listed under **Unfinished playlists**.
 6. Play it in Plexamp.
 
-A running job can be stopped at any time. Tracks already written stay in Plex; nothing is deleted.
+A running job can be stopped at any time. The message says exactly what was changed in Plex.
+
+## Unfinished playlists
+
+*Tested in simulation only.*
+
+If writing is interrupted (you press Stop, the connection drops, the app closes, or Plex returns an error), the playlist is left partly written. When replacing, its old tracks are already gone. The intended order is saved in `%APPDATA%\PlexampTrueRandom\unfinished` before writing starts, so the playlist appears under **Unfinished playlists**:
+
+- **Finish** reads the playlist back from Plex. If it holds the start of the intended order, only the rest is added; otherwise its tracks are replaced. Then every position is checked, as usual. A preset's playlist is recorded against the preset once finished.
+- **Forget** stops listing it and changes nothing in Plex.
+
+If the playlist was deleted in Plex meanwhile, Finish makes a new one. If it's no longer marked as made by this app, Finish refuses. Rolling cycles don't use this list: a cycle only moves on after a verified write, so pressing **Next** again rewrites the same batch.
 
 ## Skipping repeats
 

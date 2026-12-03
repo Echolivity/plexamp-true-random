@@ -22,6 +22,7 @@ from typing import Any
 
 from .dedupe import DedupeMode
 from .playlist import (
+    Journal,
     PlaylistClient,
     PlaylistOptions,
     ProgressCallback,
@@ -123,6 +124,7 @@ async def run_preset(
     filters: FiltersFactory,
     randbelow: RandBelow | None = None,
     on_progress: ProgressCallback | None = None,
+    journal: Journal | None = None,
 ) -> tuple[Preset, ShuffledPlaylist]:
     """Shuffle again with the preset's settings into its own playlist."""
     preset = store.load(preset_id)
@@ -143,5 +145,6 @@ async def run_preset(
         options=preset.options(await filters(), replace_key),
         randbelow=randbelow,
         on_progress=on_progress,
+        journal=journal,
     )
     return record_run(store, preset, result), result
