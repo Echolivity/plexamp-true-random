@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 from collections import Counter
-from itertools import permutations
+from itertools import permutations, product
 
 import pytest
 from fake_plex import FakePlexServer, FakeTrack
 
 from plexamp_true_random.cycle import CycleStore, start_cycle
-from plexamp_true_random.dedupe import drop_duplicates, normalise, song_key
+from plexamp_true_random.dedupe import (
+    drop_duplicates,
+    normalise,
+    shuffle_unique,
+    song_key,
+)
 from plexamp_true_random.playlist import PlaylistOptions, create_shuffled_playlist
 from plexamp_true_random.plex.client import PlexClient, PlexTrack
+from plexamp_true_random.randomizer import fisher_yates
 
 
 def track(key, title, artist="Bob Marley & The Wailers", track_artist=None):
@@ -102,3 +108,64 @@ async def test_versions_mode_and_cycles(tmp_path):
                                   title="C", chunk_size=25, dedupe="versions")
     assert exact.track_count == 80 and loose.track_count == 40
     assert len(cycle.cycle.order) == 40 and cycle.cycle.dedupe == "versions"
+
+
+# --- one song per artist -----------------------------------------------------
+
+def test_artist_mode_matches_artists_not_songs():
+    a = track("1", "Exodus")
+    assert song_key(a, "artist") == song_key(track("2", "Jamming"), "artist")
+    assert song_key(a, "artist") == song_key(track("3", "Jamming", track_artist="Bob Marley & The Wailers ft. X"), "artist")
+    assert song_key(a, "artist") != song_key(track("4", "Exodus", artist="Peter Tosh"), "artist")
+
+
+@pytest.mark.parametrize("artist", ["", "Various Artists", "VA", "Unknown Artist"])
+def test_artist_mode_never_merges_unattributed_tracks(artist):
+    tracks = [track("1", "A", artist=artist), track("2", "B", artist=artist)]
+    assert drop_duplicates(tracks, "artist") == (tracks, 0)
+
+
+def test_compilation_tracks_use_their_track_artist():
+    comp = track("1", "Exodus", artist="Various Artists", track_artist="Bob Marley & The Wailers")
+    kept, dropped = drop_duplicates([comp, track("2", "Jamming")], "artist")
+    assert kept == [comp] and dropped == 1
+
+
+def scripted(choices):
+    it = iter(choices)
+    def randbelow(upper):
+        return next(it)
+    return randbelow
+
+
+def every_outcome(tracks, mode):
+    """Run shuffle_unique once for every possible sequence of random choices."""
+    n = len(tracks)
+    outcomes = []
+    for first in product(*(range(k) for k in range(n, 1, -1))):
+        survivors = len(drop_duplicates(fisher_yates(tracks, scripted(first)), mode)[0])
+        for second in product(*(range(k) for k in range(survivors, 1, -1))):
+            kept, _ = shuffle_unique(tracks, mode, scripted(first + second))
+            outcomes.append(tuple(t.rating_key for t in kept))
+    return outcomes
+
+
+def test_dropping_first_copies_alone_would_bias_the_order():
+    """Why the second shuffle exists: the artist with more tracks lands first 3 times in 4."""
+    tracks = [track("1", "A"), track("2", "B"), track("3", "C"), track("4", "D", artist="Peter Tosh")]
+    leaders = Counter(drop_duplicates(order, "artist")[0][0].artist for order in permutations(tracks))
+    assert leaders["Peter Tosh"] == 6 and sum(leaders.values()) == 24
+
+
+def test_one_per_artist_picks_each_song_equally_and_orders_uniformly():
+    tracks = [track("1", "A"), track("2", "B"), track("3", "C"), track("4", "D", artist="Peter Tosh")]
+    outcomes = Counter(every_outcome(tracks, "artist"))
+    # 3 equally likely Marley songs x 2 equally likely orders = 6 outcomes, 8 ways each
+    assert len(outcomes) == 6 and set(outcomes.values()) == {8}
+
+
+def test_duplicate_songs_pick_each_copy_equally_and_order_uniformly():
+    tracks = [track("1", "Same"), track("2", "Same"), track("3", "Other"), track("4", "Third")]
+    outcomes = Counter(every_outcome(tracks, "exact"))
+    # 2 copies x 3! orders = 12 outcomes, equally likely
+    assert len(outcomes) == 12 and len(set(outcomes.values())) == 1

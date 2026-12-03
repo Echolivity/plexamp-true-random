@@ -31,7 +31,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .dedupe import DedupeMode, drop_duplicates
+from .dedupe import DedupeMode, shuffle_unique
 from .playlist import (
     PlaylistClient,
     Progress,
@@ -126,9 +126,10 @@ async def _shuffled_order(
 ) -> list[str]:
     tracks = await load_tracks(client, library_key, filters, report)
     report(Progress("shuffling", 0, len(tracks)))
-    shuffled = shuffle_tracks(tracks, randbelow=randbelow)
     if dedupe:
-        shuffled, _ = drop_duplicates(shuffled, dedupe)
+        shuffled, _ = shuffle_unique(tracks, dedupe, randbelow)
+    else:
+        shuffled = shuffle_tracks(tracks, randbelow=randbelow)
     return [t.rating_key for t in shuffled]
 
 

@@ -164,7 +164,7 @@ def test_filter_schema_choices_and_count_endpoints(plex_setup):
     assert bad_section.status_code == 422
 
 
-def test_playlist_job_with_filters_limit_spacing_and_replace(plex_setup):
+def test_playlist_job_with_filters_limit_and_replace(plex_setup):
     plex_setup.rich_tracks = [
         FakeTrack(str(1000 + i), artist=f"A{i % 9}", genres=("11",) if i % 2 else ("12",))
         for i in range(300)
@@ -174,7 +174,7 @@ def test_playlist_job_with_filters_limit_spacing_and_replace(plex_setup):
     body = {
         "machine_identifier": "abc123", "library_key": "7", "title": "Odd rock",
         "filters": {"match": "all", "rules": [{"field": "album.genre", "operator": "=", "values": ["11"]}]},
-        "limit": 100, "spacing": "artist", "spacing_window": 3,
+        "limit": 100,
     }
     with TestClient(app) as client:
         job = wait_for_job(client, client.post("/api/plex/playlists", json=body).json()["job_id"])
@@ -273,7 +273,7 @@ def test_rolling_cycle_through_the_api(plex_setup, cycle_store):
 
 def test_cycle_cannot_be_combined_with_other_modes(plex_setup, cycle_store):
     with TestClient(app) as client:
-        for extra in ({"limit": 10}, {"spacing": "artist"}, {"replace_playlist_key": "1"}):
+        for extra in ({"limit": 10}, {"replace_playlist_key": "1"}):
             response = client.post("/api/plex/playlists", json={
                 "machine_identifier": "abc123", "library_key": "7", "cycle_size": 100, **extra,
             })

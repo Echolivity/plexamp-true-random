@@ -9,7 +9,6 @@ from fake_plex import FakePlexServer, FakeTrack
 from plexamp_true_random.playlist import APP_MARKER, ReplaceRefusedError
 from plexamp_true_random.plex.client import PlexClient
 from plexamp_true_random.presets import PresetStore, new_preset, run_preset
-from plexamp_true_random.spacing import count_violations
 
 
 def library(n: int) -> list[FakeTrack]:
@@ -37,8 +36,8 @@ def store(tmp_path):
 async def test_first_run_creates_then_refreshes_replace_the_same_playlist(store):
     server = FakePlexServer(rich_tracks=library(300))
     preset = new_preset(title="Rock 25", machine_identifier="abc123", library_key="7",
-                        filters={"match": "all", "rules": [{"field": "album.genre"}]}, limit=25,
-                        spacing="artist", spacing_window=2, description="Album Genre is Rock · 25 tracks")
+                        filters={"match": "all", "rules": [{"field": "album.genre"}]}, limit=3,
+                        dedupe="artist", description="Album Genre is Rock · 3 tracks · one song per artist")
     store.save(preset)
     rock_keys = {t.key for t in server.rich_tracks if t.genres == ("11",)}
     artist = {t.key: t.artist for t in server.rich_tracks}
@@ -48,12 +47,12 @@ async def test_first_run_creates_then_refreshes_replace_the_same_playlist(store)
         _, again = await run_preset(plex, store, preset.id, filters=rock, randbelow=random.Random(2).randrange)
     assert again.playlist_key == made.playlist_key and len(server.playlists) == 1
     after = server.playlists[made.playlist_key]
-    assert len(before) == len(after) == 25 and after != before
+    assert len(before) == len(after) == 3
     assert set(after) <= rock_keys
-    assert count_violations(after, artist.get, 2) <= 2
+    assert len({artist[k] for k in after}) == 3  # one song per artist
     assert server.playlist_meta[made.playlist_key]["summary"] == APP_MARKER
     saved = store.load(preset.id)
-    assert saved.playlist_key == made.playlist_key and saved.last_track_count == 25 and saved.last_run_at
+    assert saved.playlist_key == made.playlist_key and saved.last_track_count == 3 and saved.last_run_at
 
 
 @pytest.mark.asyncio
@@ -82,3 +81,15 @@ def test_store_lists_by_title_and_rejects_bad_ids(store):
     assert [p.title for p in store.list()] == ["A side", "b side"]
     with pytest.raises(KeyError):
         store.load("../x")
+
+
+def test_presets_saved_with_spacing_still_load(store):
+    """Spacing was removed; presets saved by older versions load without it."""
+    store._records.write("0123abcd", {
+        "id": "0123abcd", "title": "Old", "machine_identifier": "abc123", "library_key": "7",
+        "spacing": "artist", "spacing_window": 3,
+        "description": "All tracks · 25 tracks · artist spacing 3",
+    })
+    preset = store.load("0123abcd")
+    assert preset.description == "All tracks · 25 tracks"
+    assert "spacing" not in preset.public() and preset.options((), None).dedupe is None

@@ -8,7 +8,7 @@ A Windows-first companion application for creating genuinely randomized, ordered
 
 ## Status
 
-Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (166 tests) running against a simulated Plex server.
+Checked on 3 December 2026. "Real server" means a Windows 10 PC with one Plex Media Server and a 244,514-track music library. "Simulation" means the automated test suite (169 tests) running against a simulated Plex server.
 
 **Verified on a real Plex server**
 - Plex sign-in, server discovery and library listing.
@@ -20,13 +20,12 @@ Checked on 1 December 2026. "Real server" means a Windows 10 PC with one Plex Me
 
 **Tested in simulation only**
 - Other filter fields (year, rating, duration and the rest) and AND/OR groups.
-- Keeping the same artist or album apart.
 - Creating playlists from a paired phone.
 - Reconnecting to a running job after a page reload.
 - Stopping a running job.
 - Rolling cycles.
 - Presets.
-- Skipping duplicate songs.
+- Skipping duplicate songs and one song per artist.
 
 **Not yet tested**
 - The double-click Windows launcher.
@@ -43,24 +42,32 @@ This is a companion application, not a Plexamp modification or a replacement for
 
 1. Sign in with Plex's own PIN page and find your servers and music libraries.
 2. Read every track in the library, or only those matching your filters, with bounded pagination.
-3. Shuffle with Fisher–Yates, using `secrets.randbelow` for unbiased random numbers. Optionally keep a random sample, and optionally keep the same artist or album apart (which makes the order less than perfectly random).
+3. Shuffle with Fisher–Yates, using `secrets.randbelow` for unbiased random numbers. Optionally skip repeats (duplicate songs, or all but one song per artist) and keep a random sample. Every option keeps the order fully random.
 4. Write an ordinary Plex audio playlist in that order, 200 tracks per request, or replace the tracks of one this app made.
 5. Read the playlist back and check that every position matches; if not, report it and leave the playlist for you to inspect.
 6. Play it in Plexamp.
 
 A running job can be stopped at any time. Tracks already written stay in Plex; nothing is deleted.
 
-## Skipping duplicate songs
+## Skipping repeats
 
 *Tested in simulation only.*
 
-Under **Duplicates**, choose **Skip duplicate songs** to keep one copy of each song with the same title and artist. Matching ignores case, accents, punctuation and "&" versus "and", so *Roots Rock Reggae* and *Roots, Rock, Reggae* count as one song. **Also skip other versions** goes further: it ignores bracketed notes and dash suffixes in titles (live, remastered, remix) and featured artists. The copy that's kept is the first one in the shuffled order, so each copy is equally likely to be kept and the order stays fully random. Tracks with no title are never merged. Presets and rolling cycles remember this setting.
+Under **Repeats**:
+
+- **Skip duplicate songs** keeps one copy of each song with the same title and artist. Matching ignores case, accents, punctuation and "&" versus "and", so *Roots Rock Reggae* and *Roots, Rock, Reggae* count as one song. Tracks with no title are never merged.
+- **Also skip other versions** goes further: it ignores bracketed notes and dash suffixes in titles (live, remastered, remix) and featured artists.
+- **One song per artist** keeps a single track by each artist. Featured artists are ignored ("Artist feat. Guest" counts as Artist). On compilations the track artist is used. Tracks with no known artist, or credited only to "Various Artists", are all kept.
+
+How it stays fair: the tracks are shuffled, the first copy of each song (or artist) is kept, and the kept tracks are shuffled again with fresh randomness. The first shuffle makes every copy equally likely to be kept. The second is needed because otherwise an artist with many tracks would tend to land near the top. Tests check every possible outcome on small examples to confirm that each song and each order is equally likely. Presets and rolling cycles remember this setting.
+
+Earlier versions offered artist and album *spacing*. It was removed because it made the order less than fully random. Presets saved with spacing still load and simply run without it.
 
 ## Presets
 
 *Tested in simulation only.*
 
-When creating a playlist, tick **Save these settings as a preset you can refresh in one tap**. The preset remembers the library, filters, how many tracks and spacing, and the playlist it made, with a plain-English summary such as "Mood is Bittersweet · 25 tracks · artist spacing 3".
+When creating a playlist, tick **Save these settings as a preset you can refresh in one tap**. The preset remembers the library, filters, how many tracks and which repeats to skip, and the playlist it made, with a plain-English summary such as "Mood is Bittersweet · 25 tracks · one song per artist".
 
 Under **Presets**, **Refresh** shuffles again with the same settings and replaces the tracks in the same playlist; it works from the PC or a paired phone. If the playlist was deleted in Plex, a new one is made; if it's no longer marked as made by this app, the refresh is refused. Presets are stored in `%APPDATA%\PlexampTrueRandom\presets` (no secrets). **Remove** forgets a preset on this PC; its playlist stays in Plex. Rolling cycles are saved automatically, so they don't need a preset.
 

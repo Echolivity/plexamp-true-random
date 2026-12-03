@@ -1,22 +1,21 @@
 """Create a truly shuffled Plex playlist and verify its order.
 
 Flow: enumerate the tracks in a music library (optionally filtered by Plex),
-shuffle with Fisher-Yates, optionally keep a random sample and space out
-artists or albums, write an ordinary Plex playlist in batches (new, or replacing
+shuffle with Fisher-Yates, optionally skip duplicates or keep one track per
+artist and keep a random sample, write an ordinary Plex playlist in batches (new, or replacing
 the contents of one this app made), then read the playlist back and confirm
 Plex stored exactly the intended order. Nothing here talks to Plex except
 through the ``PlexClient`` methods it is given.
 """
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Hashable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal, Protocol
+from typing import Protocol
 
-from .dedupe import DedupeMode, drop_duplicates
+from .dedupe import DedupeMode, shuffle_unique
 from .plex.client import PlexError, PlexPlaylist, PlexTrack
 from .randomizer import RandBelow, shuffle_tracks
-from .spacing import space_out
 
 DEFAULT_BATCH_SIZE = 200
 """Rating keys per request. Keys travel in the request URL, so batches keep
@@ -55,16 +54,9 @@ class PlaylistClient(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
-class Spacing:
-    by: Literal["artist", "album"]
-    window: int
-
-
-@dataclass(frozen=True, slots=True)
 class PlaylistOptions:
     filters: Sequence[tuple[str, str]] = ()
     limit: int | None = None
-    spacing: Spacing | None = None
     replace_playlist_key: str | None = None
     dedupe: DedupeMode | None = None
 
@@ -112,19 +104,6 @@ def batches(items: Sequence[str], size: int) -> list[Sequence[str]]:
     if size < 1:
         raise ValueError("batch size must be at least 1")
     return [items[i : i + size] for i in range(0, len(items), size)]
-
-
-def spacing_key(track: PlexTrack, by: str) -> Hashable:
-    """Key for spacing. Tracks with unknown artist or album are never held back."""
-    if by == "album":
-        value: Hashable = track.album_key or (
-            (track.artist or "").casefold(), (track.album or "").casefold()
-        )
-        missing = not track.album_key and not track.album
-    else:
-        artist = track.track_artist or track.artist or ""
-        value, missing = artist.casefold(), not artist
-    return ("unknown", track.rating_key) if missing else value
 
 
 def find_replaceable(playlists: Sequence[PlexPlaylist], playlist_key: str) -> PlexPlaylist:
@@ -238,17 +217,15 @@ async def create_shuffled_playlist(
 
     tracks = await load_tracks(client, library_key, options.filters, report)
     report(Progress("shuffling", 0, len(tracks)))
-    shuffled = shuffle_tracks(tracks, randbelow=randbelow)
-    del tracks
     duplicates = 0
     if options.dedupe:
-        # Keep each song's first copy in the shuffle: every copy is equally likely to be kept.
-        shuffled, duplicates = drop_duplicates(shuffled, options.dedupe)
+        # One random copy per song (or artist), then a fresh shuffle (see dedupe.py).
+        shuffled, duplicates = shuffle_unique(tracks, options.dedupe, randbelow)
+    else:
+        shuffled = shuffle_tracks(tracks, randbelow=randbelow)
+    del tracks
     if options.limit is not None:
         del shuffled[options.limit :]  # the first N of a uniform shuffle is a uniform sample
-    if options.spacing is not None:
-        by = options.spacing.by
-        shuffled = space_out(shuffled, lambda t: spacing_key(t, by), options.spacing.window)
     order = [track.rating_key for track in shuffled]
     del shuffled
     written = await write_and_verify(

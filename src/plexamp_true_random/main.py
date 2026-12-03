@@ -9,7 +9,7 @@ import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, dataclass, field, fields
 from datetime import date
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -23,6 +23,7 @@ from .cycle import (
     default_data_dir,
     start_cycle,
 )
+from .dedupe import DedupeMode
 from .phone import (
     COOKIE_NAME,
     PHONE_PUBLIC,
@@ -38,7 +39,6 @@ from .playlist import (
     PlaylistOptions,
     PlaylistVerificationError,
     Progress,
-    Spacing,
     create_shuffled_playlist,
 )
 from .plex.auth import PlexDeviceKey, PlexPin, PlexPinClient
@@ -255,12 +255,10 @@ class PlaylistRequest(BaseModel):
     title: str = Field(default="", max_length=200)
     filters: dict[str, Any] | None = None
     limit: int | None = Field(default=None, ge=1, le=10_000_000)
-    spacing: Literal["artist", "album"] | None = None
-    spacing_window: int = Field(default=3, ge=1, le=50)
     replace_playlist_key: str | None = Field(default=None, pattern=r"^[0-9]+$", max_length=20)
     cycle_size: int | None = Field(default=None, ge=1, le=MAX_CYCLE_SIZE)
     save_preset: bool = False
-    dedupe: Literal["exact", "versions"] | None = None
+    dedupe: DedupeMode | None = None
     description: str = Field(default="", max_length=300)
 
 
@@ -375,10 +373,10 @@ def _ensure_idle() -> None:
 @app.post("/api/plex/playlists", status_code=202)
 async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
     _ensure_idle()
-    if request.cycle_size and (request.limit or request.spacing or request.replace_playlist_key):
+    if request.cycle_size and (request.limit or request.replace_playlist_key):
         raise HTTPException(
             status_code=422,
-            detail="A rolling cycle can't be combined with a sample size, spacing or replacing",
+            detail="A rolling cycle can't be combined with a sample size or replacing",
         )
     if request.cycle_size and request.save_preset:
         raise HTTPException(status_code=422, detail="Rolling cycles are saved automatically")
@@ -402,7 +400,6 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
         options = PlaylistOptions(
             filters=filters,
             limit=request.limit,
-            spacing=Spacing(request.spacing, request.spacing_window) if request.spacing else None,
             replace_playlist_key=request.replace_playlist_key,
             dedupe=request.dedupe,
         )
@@ -417,7 +414,6 @@ async def start_shuffled_playlist(request: PlaylistRequest) -> dict[str, Any]:
             preset = new_preset(
                 title=made.title, machine_identifier=mid, library_key=request.library_key,
                 filters=request.filters if filtered else None, limit=request.limit,
-                spacing=request.spacing, spacing_window=request.spacing_window,
                 dedupe=request.dedupe, description=request.description.strip(),
             )
             job.preset_id = record_run(_presets, preset, made).id
@@ -854,7 +850,7 @@ async function watchJob(id,bar,msg){
         loadCycles(j.cycle_id,msg.textContent);  // the list redraws, so pass the message on
       }else{
         msg.textContent=(j.replaced?'Replaced the tracks in “':'Created “')+j.title+'” with '+fmt(j.track_count)+
-          ' tracks in verified random order.'+(j.duplicates_skipped?' Skipped '+fmt(j.duplicates_skipped)+' duplicate copies.':'')+
+          ' tracks in verified random order.'+(j.duplicates_skipped?' Left out '+fmt(j.duplicates_skipped)+' repeats.':'')+
           ' Find it under Playlists in Plexamp.';
         if(j.preset_id)loadPresets(j.preset_id,msg.textContent);
       }
@@ -1078,26 +1074,20 @@ function libraryItem(server,lib){
   const cycleIn=numInput('');cycleIn.value='1000';cycleIn.min='1';cycleIn.max='50000';cycleIn.step='1';cycleIn.setAttribute('aria-label','Tracks per batch');
   cycleIn.onfocus=()=>{cycleR.input.checked=true;cycleR.input.dispatchEvent(new Event('change'))};
   cycleR.label.append(cycleIn,document.createTextNode('tracks at a time'));
-  const cycleNote=el('p','note','Every matching track is used once before any repeats. Each refresh fills the same playlist with the next batch. Spacing and replacing aren’t available for cycles.');
+  const cycleNote=el('p','note','Every matching track is used once before any repeats. Each refresh fills the same playlist with the next batch. Replacing isn’t available for cycles.');
   cycleNote.hidden=true;
   const sizeBox=el('div','opts');sizeBox.append(allR.label,sampleR.label,cycleR.label,cycleNote);
 
-  // Spacing
-  const spacingSel=el('select');spacingSel.setAttribute('aria-label','Spacing');
-  spacingSel.append(opt('','Pure random order'),opt('artist','Keep the same artist apart'),opt('album','Keep the same album apart'));
-  const windowIn=numInput('');windowIn.value='3';windowIn.min='1';windowIn.max='50';windowIn.step='1';windowIn.setAttribute('aria-label','Minimum gap in tracks');
-  const windowLabel=el('label','choice');windowLabel.append(document.createTextNode('with at least'),windowIn,document.createTextNode('other tracks in between'));
-  const spacingNote=el('p','note','Spacing makes the order slightly less random: a track is moved later only when it would play too soon.');
-  windowLabel.hidden=spacingNote.hidden=true;
-  spacingSel.onchange=()=>{windowLabel.hidden=spacingNote.hidden=!spacingSel.value};
-  const spacingBox=el('div','opts');spacingBox.append(spacingSel,windowLabel,spacingNote);
-
-  // Duplicates
-  const dupSel=el('select');dupSel.setAttribute('aria-label','Duplicates');
-  dupSel.append(opt('','Keep every copy'),opt('exact','Skip duplicate songs (same title and artist)'),
-    opt('versions','Also skip other versions (live, remastered, remixes)'));
-  const dupNote=el('p','note','When a song appears more than once, one copy is kept at random; the order stays fully random.');
-  dupNote.hidden=true;dupSel.onchange=()=>{dupNote.hidden=!dupSel.value};
+  // Repeats
+  const dupSel=el('select');dupSel.setAttribute('aria-label','Repeats');
+  dupSel.append(opt('','Keep every track'),opt('exact','Skip duplicate songs (same title and artist)'),
+    opt('versions','Also skip other versions (live, remastered, remixes)'),
+    opt('artist','One song per artist'));
+  const dupNotes={exact:'When a song appears more than once, one copy is kept at random. The order stays fully random.',
+    versions:'When a song appears more than once, one copy is kept at random. The order stays fully random.',
+    artist:'Each artist appears once, with one of their songs picked at random. The order stays fully random. Tracks without a known artist, or credited to Various Artists, are all kept.'};
+  const dupNote=el('p','note','');
+  dupNote.hidden=true;dupSel.onchange=()=>{dupNote.hidden=!dupSel.value;dupNote.textContent=dupNotes[dupSel.value]||''};
   const dupBox=el('div','opts');dupBox.append(dupSel,dupNote);
 
   // Target playlist
@@ -1119,7 +1109,6 @@ function libraryItem(server,lib){
   };
   const syncCycle=()=>{
     const on=cycleR.input.checked;cycleNote.hidden=!on;
-    spacingSel.disabled=on;if(on){spacingSel.value='';spacingSel.onchange()}
     replaceR.input.disabled=on;if(on&&replaceR.input.checked){newR.input.checked=true;newR.input.onchange()}
     saveBox.disabled=on;if(on)saveBox.checked=false;
   };
@@ -1129,7 +1118,7 @@ function libraryItem(server,lib){
   const targetBox=el('div','opts');targetBox.append(newR.label,nameLabel,replaceR.label,replaceSel,replaceNote,saveLabel);
 
   form.append(el('p','section-title','Filters'),filtersBox,el('p','section-title','How many'),sizeBox,
-    el('p','section-title','Order'),spacingBox,el('p','section-title','Duplicates'),dupBox,
+    el('p','section-title','Repeats'),dupBox,
     el('p','section-title','Playlist'),targetBox);
 
   const stop=el('button','ghost','Stop');stop.type='button';stop.hidden=true;
@@ -1156,19 +1145,17 @@ function libraryItem(server,lib){
       if(replacing&&!replaceSel.value)throw new Error('Choose a playlist to replace');
       const limit=sampleR.input.checked?parseInt(sizeIn.value,10):null;
       if(sampleR.input.checked&&!(limit>=1))throw new Error('Enter how many tracks to pick');
-      const gap=parseInt(windowIn.value,10);
-      if(spacingSel.value&&!(gap>=1&&gap<=50))throw new Error('The gap must be between 1 and 50 tracks');
       const cycling=cycleR.input.checked,size=parseInt(cycleIn.value,10);
       if(cycling&&!(size>=1&&size<=50000))throw new Error('A cycle batch must be between 1 and 50,000 tracks');
       body={machine_identifier:server.machine_identifier,library_key:lib.key,title:input.value,filters:treeOrNull(),
-        limit,spacing:spacingSel.value||null,spacing_window:spacingSel.value?gap:3,
+        limit,
         replace_playlist_key:replacing?replaceSel.value:null,cycle_size:cycling?size:null,
         save_preset:saveBox.checked&&!cycling,description:'',dedupe:dupSel.value||null};
       if(body.save_preset){
         const rulesText=top?top.describe():'';
         body.description=[rulesText||'All tracks',limit?fmt(limit)+' tracks':'',
-          spacingSel.value?spacingSel.value+' spacing '+gap:'',
-          dupSel.value==='exact'?'duplicates skipped':dupSel.value==='versions'?'duplicates and versions skipped':''
+          dupSel.value==='exact'?'duplicates skipped':dupSel.value==='versions'?'duplicates and versions skipped':
+          dupSel.value==='artist'?'one song per artist':''
         ].filter(Boolean).join(' · ').slice(0,300);
       }
       if(replacing&&!confirm('Replace every track in '+replaceSel.selectedOptions[0].textContent+'? This can’t be undone.'))return;
